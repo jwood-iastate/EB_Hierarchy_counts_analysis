@@ -1,0 +1,4798 @@
+---
+title: "EB Paper I Analysis"
+author: "Jonathan S. Wood, PhD"
+date: "2026-09-01"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    number_sections: true
+    code_folding: show
+    df_print: paged
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE,
+  message = FALSE,
+  warning = FALSE,
+  cache = FALSE,
+  fig.width = 9,
+  fig.height = 6,
+  dpi = 150
+)
+options(
+  scipen = 999,
+  dplyr.summarise.inform = FALSE,
+  width = 120
+)
+```
+
+Clear cache and make sure it is a clean run:
+```{r}
+stamp <- format(Sys.time(), "%Y%m%d_%H%M%S")
+
+# Preserve the previous outputs rather than mixing old and new files.
+if (dir.exists("analysis_outputs")) {
+  archived_output <- paste0(
+    "analysis_outputs_superseded_",
+    stamp
+  )
+
+  renamed <- file.rename(
+    "analysis_outputs",
+    archived_output
+  )
+
+  if (!renamed) {
+    stop(
+      "The existing analysis_outputs directory could not be archived."
+    )
+  }
+}
+
+# Delete the cache and generated dependency directory.
+# Adjust the basename only if the Rmd has a different filename.
+unlink(
+  "EB_Paper_I_Real_World_Analysis_cache",
+  recursive = TRUE,
+  force = TRUE
+)
+
+unlink(
+  "EB_Paper_I_Real_World_Analysis_files",
+  recursive = TRUE,
+  force = TRUE
+)
+```
+
+
+# Purpose and analysis status
+
+This file documents the real-world data component of Paper I. It is designed to:
+
+1. prepare and verify the Washington two-lane rural highway data distributed with `flexCountReg`;
+2. create a location-grouped training/validation split and grouped cross-validation folds;
+3. estimate a common mean specification with several count distributions;
+4. compare marginal count-model fit and held-out predictive performance;
+5. compute hierarchy-specific empirical Bayes (EB) posterior means and best linear predictors (BLPs) where the required latent hierarchy is established;
+6. compare location-level EB estimates and rankings over HSM multi-year windows; and
+7. save reproducible tables, figures, model objects, split definitions, and session information.
+
+The annual segment-year is the observation used to estimate the marginal count models (the SPF), as in conventional SPF development. All records for a location are assigned to the same data partition to prevent leakage, and parameter uncertainty is assessed by location-block resampling. Multiple years are combined for EB as in the Highway Safety Manual (AASHTO, 2010): annual SPF predictions and observed crashes are summed over each location's observation window, and EB is applied once to the window totals with the annual dispersion parameter. The window is therefore the observation period for every hierarchy. For NB2 this reproduces the HSM multi-year EB formula exactly (checked below). Separate annual posteriors are retained only as a supplementary comparison. Temporal persistence beyond the window is outside the scope of Paper I.
+
+# Analysis configuration
+
+```{r configuration}
+# Reproducibility seeds
+SPLIT_SEED <- 20260828L
+CV_SEED <- 20260829L
+RESIDUAL_SEED <- 20260830L
+BOOTSTRAP_SEED <- 20260831L
+PAIRED_VALIDATION_BOOTSTRAP_SEED <- 20260901L
+CV_PAIRED_BOOTSTRAP_SEED <- 20260902L
+N_PAIRED_BOOTSTRAPS <- 2000L
+
+
+# Data partition and validation settings
+TRAIN_PROPORTION <- 0.80
+N_GROUPED_FOLDS <- 5L
+CALIBRATION_GROUPS <- 10L
+TAIL_THRESHOLD <- 3L
+SCREENING_PROPORTIONS <- c(0.01, 0.05, 0.10)
+
+# Estimation settings
+PRIMARY_METHODS <- c("BFGS", "BHHH", "NM")
+MAX_ITERATIONS <- 3000L
+DEFAULT_NDRAWS <- 2500L
+PMF_NDRAWS <- 5000L
+CURE_RESAMPLES <- 100L
+
+# Numerical settings
+PROBABILITY_FLOOR <- .Machine$double.xmin
+PMF_MASS_TOLERANCE <- 1e-8
+PMF_INITIAL_SUPPORT <- 30L
+PMF_MAX_SUPPORT <- 250L
+COM_QUADRATURE_NODES <- 64L
+
+# Computational flags
+RUN_EXTENDED_MODELS <- TRUE
+RUN_CURE_PLOTS <- TRUE
+RUN_RANDOMIZED_RESIDUALS <- TRUE
+RUN_GROUPED_CV <- TRUE
+RUN_BLOCK_BOOTSTRAP <- TRUE
+RUN_COM_UNIT_GAP_EB <- TRUE
+REFIT_SELECTED_MODELS_ON_FULL_DATA <- TRUE
+RUN_PAIRED_VALIDATION_BOOTSTRAP <- TRUE
+
+# Output directories
+OUTPUT_ROOT <- "analysis_outputs"
+TABLE_DIR <- file.path(OUTPUT_ROOT, "tables")
+FIGURE_DIR <- file.path(OUTPUT_ROOT, "figures")
+MODEL_DIR <- file.path(OUTPUT_ROOT, "models")
+DATA_DIR <- file.path(OUTPUT_ROOT, "data")
+LOG_DIR <- file.path(OUTPUT_ROOT, "logs")
+
+## Other
+MAIN_CALIBRATION_MODELS <- c("Poisson", "NB2", "PIG2", "Sichel")
+MAIN_EB_MODELS <- c("NB2", "PIG2", "Sichel", "GP2")
+
+purrr::walk(
+  c(OUTPUT_ROOT, TABLE_DIR, FIGURE_DIR, MODEL_DIR, DATA_DIR, LOG_DIR),
+  ~ dir.create(.x, recursive = TRUE, showWarnings = FALSE)
+)
+```
+
+# Packages and computational environment
+
+The analysis uses the released version of `flexCountReg` available in the active R library. Package installation is intentionally not performed inside this file. The final archived analysis should be run in a frozen package environment.
+
+```{r packages}
+required_packages <- c(
+  "tidyverse",
+  "flexCountReg",
+  "modelr",
+  "moments",
+  "randtoolbox",
+  "statmod",
+  "knitr",
+  "scales",
+  "future",
+  "furrr"
+)
+
+missing_packages <- required_packages[
+  !vapply(required_packages, requireNamespace, logical(1), quietly = TRUE)
+]
+
+if (length(missing_packages) > 0L) {
+  stop(
+    "Install the following packages before running the analysis: ",
+    paste(missing_packages, collapse = ", ")
+  )
+}
+
+library(tidyverse)
+library(flexCountReg)
+
+package_versions <- tibble(
+  package = required_packages,
+  version = vapply(
+    required_packages,
+    function(pkg) as.character(utils::packageVersion(pkg)),
+    character(1)
+  )
+)
+
+detected_cores <- parallel::detectCores(
+  logical = FALSE
+)
+
+if (!is.finite(detected_cores)) {
+  detected_cores <- 2L
+}
+
+# Four workers is a reasonable starting point.
+# Five can be used when sufficient memory is available.
+CV_WORKERS <- min(
+  N_GROUPED_FOLDS,
+  max(1L, detected_cores - 1L),
+  4L
+)
+
+CV_CACHE_VERSION <-
+  "v2_revised_pmf_engine"
+
+CV_CACHE_DIR <- file.path(
+  OUTPUT_ROOT,
+  "cv_cache",
+  CV_CACHE_VERSION
+)
+
+CV_FORCE_RERUN <- FALSE
+
+dir.create(
+  CV_CACHE_DIR,
+  recursive = TRUE,
+  showWarnings = FALSE
+)
+
+knitr::kable(package_versions, caption = "Package versions used in this run.")
+```
+
+```{r package-citation}
+# Save the package citation used for the manuscript bibliography.
+flexcountreg_citation <- capture.output(utils::citation("flexCountReg"))
+writeLines(
+  flexcountreg_citation,
+  con = file.path(LOG_DIR, "flexCountReg_citation.txt")
+)
+```
+
+# Helper functions
+
+The helpers in this section provide explicit, version-pinned access to fitted model components, marginal probabilities, predictive diagnostics, and hierarchy-specific posterior quantities. Several functions call non-exported `flexCountReg` routines using `:::`. This is acceptable for a frozen research analysis, but it requires recording the exact package version and rerunning all unit checks if the package version changes.
+
+## General helpers
+
+```{r general-helpers}
+`%||%` <- function(x, y) {
+  if (is.null(x)) y else x
+}
+
+assert_columns <- function(data, columns) {
+  missing <- setdiff(columns, names(data))
+  if (length(missing) > 0L) {
+    stop("Missing required columns: ", paste(missing, collapse = ", "))
+  }
+  invisible(TRUE)
+}
+
+safe_divide <- function(numerator, denominator) {
+  out <- rep(NA_real_, length(numerator))
+  valid <- is.finite(numerator) & is.finite(denominator) & denominator != 0
+  out[valid] <- numerator[valid] / denominator[valid]
+  out
+}
+
+accepted_maxlik_codes <- c(0L, 1L, 2L, 3L, 8L)
+
+is_usable_countreg_fit <- function(object) {
+  if (is.null(object) || !inherits(object, "flexCountReg")) return(FALSE)
+  model <- object$model
+  estimates_ok <- !is.null(model$estimate) && all(is.finite(model$estimate))
+  likelihood_ok <- !is.null(model$maximum) && is.finite(model$maximum)
+  estimates_ok && likelihood_ok
+}
+
+extract_convergence_information <- function(object) {
+  model <- object$model
+  code <- model$code %||% model$convergence %||% model$returnCode %||% NA_integer_
+  message <- model$message %||% NA_character_
+
+  tibble(
+    convergence_code = suppressWarnings(as.integer(code)[1]),
+    convergence_message = as.character(message)[1],
+    accepted_code = is.na(convergence_code) | convergence_code %in% accepted_maxlik_codes
+  )
+}
+
+standardized_mean_difference <- function(x_train, x_validation) {
+  pooled_sd <- sqrt((stats::var(x_train, na.rm = TRUE) +
+                       stats::var(x_validation, na.rm = TRUE)) / 2)
+  if (!is.finite(pooled_sd) || pooled_sd == 0) return(NA_real_)
+  (mean(x_train, na.rm = TRUE) - mean(x_validation, na.rm = TRUE)) / pooled_sd
+}
+
+format_model_name <- function(x) {
+  dplyr::recode(
+    x,
+    POISSON = "Poisson",
+    NB1 = "NB1",
+    NB2 = "NB2",
+    NBP = "NB-P",
+    PIG2 = "PIG2",
+    PLN = "Poisson-lognormal",
+    SI = "Sichel",
+    GP2 = "Generalized Poisson 2",
+    COM = "COM-Poisson",
+    .default = x
+  )
+}
+
+pmf_coherence_check <- function(
+    object,
+    data,
+    response = "Total_crashes",
+    maximum_checked_count = NULL,
+    tolerance = 1e-8) {
+
+  if (!inherits(object, "flexCountReg")) {
+    stop("`object` must be a fitted flexCountReg model.")
+  }
+
+  if (!response %in% names(data)) {
+    stop("The response variable was not found in `data`.")
+  }
+
+  n <- nrow(data)
+  y_observed <- as.integer(data[[response]])
+
+  if (is.null(maximum_checked_count)) {
+    maximum_checked_count <- max(
+      10L,
+      max(y_observed, na.rm = TRUE)
+    )
+  }
+
+  checked_support <- 0:maximum_checked_count
+
+  # Each column contains P(Y = k) for every observation.
+  probability_matrix <- vapply(
+    checked_support,
+    FUN = function(k) {
+      model_pmf(
+        object = object,
+        newdata = data,
+        y = k
+      )
+    },
+    FUN.VALUE = numeric(n)
+  )
+
+  probability_observed <- model_pmf(
+    object = object,
+    newdata = data,
+    y = y_observed
+  )
+
+  probability_zero <- probability_matrix[, 1L]
+  partial_probability_mass <- rowSums(probability_matrix)
+
+  # For y > 0, P(Y = y) cannot exceed P(Y > 0).
+  event_probability_bound <- ifelse(
+    y_observed == 0L,
+    probability_zero,
+    1 - probability_zero
+  )
+
+  nonfinite_count <- sum(
+    !is.finite(probability_matrix) |
+      !is.finite(probability_observed)
+  )
+
+  out_of_range_count <- sum(
+    probability_matrix < -tolerance |
+      probability_matrix > 1 + tolerance
+  )
+
+  partial_mass_violations <- sum(
+    partial_probability_mass > 1 + tolerance
+  )
+
+  event_bound_violations <- sum(
+    probability_observed >
+      event_probability_bound + tolerance
+  )
+
+  pass <- all(
+    nonfinite_count == 0L,
+    out_of_range_count == 0L,
+    partial_mass_violations == 0L,
+    event_bound_violations == 0L
+  )
+
+  list(
+    pass = pass,
+
+    summary = tibble::tibble(
+      pass = pass,
+      checked_support_maximum = maximum_checked_count,
+      nonfinite_count = nonfinite_count,
+      out_of_range_count = out_of_range_count,
+      partial_mass_violations = partial_mass_violations,
+      event_bound_violations = event_bound_violations,
+      maximum_partial_mass = max(
+        partial_probability_mass,
+        na.rm = TRUE
+      ),
+      maximum_probability = max(
+        probability_matrix,
+        na.rm = TRUE
+      )
+    ),
+
+    row_level = tibble::tibble(
+      row = seq_len(n),
+      y = y_observed,
+      p_zero = probability_zero,
+      p_observed = probability_observed,
+      event_probability_bound = event_probability_bound,
+      partial_probability_mass =
+        partial_probability_mass,
+      event_bound_violation =
+        probability_observed >
+          event_probability_bound + tolerance,
+      partial_mass_violation =
+        partial_probability_mass > 1 + tolerance
+    )
+  )
+}
+
+run_cv_fold <- function(
+    fold_number,
+    force_rerun = CV_FORCE_RERUN) {
+
+  cache_file <- file.path(
+    CV_CACHE_DIR,
+    sprintf(
+      "cv_fold_%02d.rds",
+      fold_number
+    )
+  )
+
+  if (
+    file.exists(cache_file) &&
+    !isTRUE(force_rerun)
+  ) {
+    message(
+      "Reading cached CV fold ",
+      fold_number,
+      "."
+    )
+
+    return(
+      readRDS(cache_file)
+    )
+  }
+
+  message(
+    "Running CV fold ",
+    fold_number,
+    "..."
+  )
+
+  fold_validation_ids <- cv_folds |>
+    dplyr::filter(
+      fold == fold_number
+    ) |>
+    dplyr::pull(ID)
+
+  fold_training <- training_data |>
+    dplyr::filter(
+      !ID %in% fold_validation_ids
+    )
+
+  fold_validation <- training_data |>
+    dplyr::filter(
+      ID %in% fold_validation_ids
+    )
+
+  fold_fits <- purrr::imap(
+    model_specs,
+    function(specification, model_name) {
+
+      message(
+        "Fold ",
+        fold_number,
+        ": fitting ",
+        model_name
+      )
+
+      fit_count_model(
+        formula = primary_formula,
+        data = fold_training,
+        family = specification$family,
+
+        # Do not use PRIMARY_METHODS here.
+        methods = specification$method,
+
+        ndraws = specification$ndraws,
+        max_iterations = MAX_ITERATIONS,
+        engine = specification$engine %||% "halton",
+        verbose = FALSE,
+
+        # Retain the PMF check.
+        run_pmf_audit = TRUE,
+        pmf_audit_max_count = 10L,
+        pmf_audit_tolerance =
+          PMF_MASS_TOLERANCE
+      )
+    }
+  )
+
+  fold_fit_log <- purrr::imap_dfr(
+    fold_fits,
+    function(result, model_name) {
+      result$attempts |>
+        dplyr::mutate(
+          fold = fold_number,
+          model = model_name,
+          .before = 1
+        )
+    }
+  )
+
+  fold_predictions <- purrr::imap_dfr(
+    fold_fits,
+    function(result, model_name) {
+
+      if (is.null(result$model)) {
+        return(tibble::tibble())
+      }
+
+      prediction_level_data(
+        object = result$model,
+        model_name = model_name,
+        data = fold_validation
+      ) |>
+        dplyr::mutate(
+          fold = fold_number,
+          .before = 1
+        )
+    }
+  )
+
+  output <- list(
+    fold = fold_number,
+    fit_log = fold_fit_log,
+    predictions = fold_predictions
+  )
+
+  saveRDS(
+    output,
+    cache_file
+  )
+
+  output
+}
+```
+
+
+```{r}
+summarise_prediction_performance <- function(prediction_data,
+                                             group_variables = "model") {
+  prediction_data |>
+    group_by(across(all_of(group_variables))) |>
+    summarise(
+      n = n(),
+      observed_total = sum(y),
+      predicted_total = sum(mu),
+      observed_to_expected = safe_divide(sum(y), sum(mu)),
+      expected_to_observed = safe_divide(sum(mu), sum(y)),
+      mean_bias = mean(mu - y),
+      MAE = mean(abs(mu - y)),
+      RMSE = sqrt(mean((mu - y)^2)),
+      negative_log_score = -mean(log_probability_observed),
+      zero_brier = mean((as.integer(y == 0) - p_zero)^2),
+      tail_brier = mean(
+        (as.integer(y >= TAIL_THRESHOLD) - p_tail)^2
+      ),
+      observed_zero_rate = mean(y == 0),
+      predicted_zero_rate = mean(p_zero),
+      observed_tail_rate = mean(y >= TAIL_THRESHOLD),
+      predicted_tail_rate = mean(p_tail),
+      .groups = "drop"
+    )
+}
+
+prediction_cluster_contributions <- function(prediction_data) {
+  required <- c(
+    "ID", "model", "y", "mu", "p_zero", "p_tail",
+    "log_probability_observed"
+  )
+  assert_columns(prediction_data, required)
+
+  prediction_data |>
+    mutate(
+      negative_log_probability = -log_probability_observed,
+      absolute_error = abs(mu - y),
+      squared_error = (mu - y)^2,
+      zero_brier_component = (as.integer(y == 0) - p_zero)^2,
+      tail_brier_component =
+        (as.integer(y >= TAIL_THRESHOLD) - p_tail)^2
+    ) |>
+    group_by(model, ID) |>
+    summarise(
+      n = n(),
+      sum_y = sum(y),
+      sum_mu = sum(mu),
+      sum_negative_log_probability = sum(negative_log_probability),
+      sum_absolute_error = sum(absolute_error),
+      sum_squared_error = sum(squared_error),
+      sum_zero_brier = sum(zero_brier_component),
+      sum_tail_brier = sum(tail_brier_component),
+      .groups = "drop"
+    )
+}
+
+summarise_cluster_contributions <- function(contributions) {
+  contributions |>
+    group_by(model) |>
+    summarise(
+      n = sum(n),
+      observed_total = sum(sum_y),
+      predicted_total = sum(sum_mu),
+      observed_to_expected = safe_divide(
+        sum(sum_y), sum(sum_mu)
+      ),
+      expected_to_observed = safe_divide(
+        sum(sum_mu), sum(sum_y)
+      ),
+      mean_bias = (sum(sum_mu) - sum(sum_y)) / sum(n),
+      negative_log_score =
+        sum(sum_negative_log_probability) / sum(n),
+      MAE = sum(sum_absolute_error) / sum(n),
+      RMSE = sqrt(sum(sum_squared_error) / sum(n)),
+      zero_brier = sum(sum_zero_brier) / sum(n),
+      tail_brier = sum(sum_tail_brier) / sum(n),
+      .groups = "drop"
+    )
+}
+
+paired_id_bootstrap <- function(prediction_data,
+                                reference_model = "NB2",
+                                n_bootstraps = N_PAIRED_BOOTSTRAPS,
+                                seed = PAIRED_VALIDATION_BOOTSTRAP_SEED) {
+  contributions <- prediction_cluster_contributions(prediction_data)
+  ids <- sort(unique(contributions$ID))
+
+  observed <- summarise_cluster_contributions(contributions)
+
+  set.seed(seed)
+  bootstrap_estimates <- purrr::map_dfr(
+    seq_len(n_bootstraps),
+    function(bootstrap_index) {
+      sampled_blocks <- tibble(
+        resample_block = seq_along(ids),
+        ID = sample(ids, length(ids), replace = TRUE)
+      )
+
+      sampled_contributions <- sampled_blocks |>
+        left_join(contributions, by = "ID")
+
+      summarise_cluster_contributions(sampled_contributions) |>
+        mutate(bootstrap = bootstrap_index, .before = 1)
+    }
+  )
+
+  metric_names <- c(
+    "negative_log_score", "MAE", "RMSE", "zero_brier",
+    "tail_brier", "mean_bias", "observed_to_expected",
+    "expected_to_observed"
+  )
+
+  observed_long <- observed |>
+    select(model, all_of(metric_names)) |>
+    pivot_longer(
+      cols = all_of(metric_names),
+      names_to = "metric",
+      values_to = "estimate"
+    )
+
+  bootstrap_long <- bootstrap_estimates |>
+    select(bootstrap, model, all_of(metric_names)) |>
+    pivot_longer(
+      cols = all_of(metric_names),
+      names_to = "metric",
+      values_to = "bootstrap_estimate"
+    )
+
+  model_intervals <- bootstrap_long |>
+    group_by(model, metric) |>
+    summarise(
+      bootstrap_se = sd(bootstrap_estimate, na.rm = TRUE),
+      lower_95 = quantile(
+        bootstrap_estimate, 0.025, na.rm = TRUE, names = FALSE
+      ),
+      upper_95 = quantile(
+        bootstrap_estimate, 0.975, na.rm = TRUE, names = FALSE
+      ),
+      .groups = "drop"
+    ) |>
+    left_join(observed_long, by = c("model", "metric")) |>
+    select(model, metric, estimate, bootstrap_se, lower_95, upper_95)
+
+  if (!reference_model %in% observed$model) {
+    stop("Reference model `", reference_model, "` is not available.")
+  }
+
+  reference_bootstrap <- bootstrap_long |>
+    filter(model == reference_model) |>
+    select(
+      bootstrap,
+      metric,
+      reference_bootstrap_estimate = bootstrap_estimate
+    )
+
+  difference_draws <- bootstrap_long |>
+    filter(model != reference_model) |>
+    inner_join(reference_bootstrap, by = c("bootstrap", "metric")) |>
+    mutate(
+      difference =
+        bootstrap_estimate - reference_bootstrap_estimate
+    )
+
+  reference_observed <- observed_long |>
+    filter(model == reference_model) |>
+    select(metric, reference_estimate = estimate)
+
+  observed_differences <- observed_long |>
+    filter(model != reference_model) |>
+    inner_join(reference_observed, by = "metric") |>
+    mutate(difference = estimate - reference_estimate) |>
+    select(model, metric, difference)
+
+  difference_intervals <- difference_draws |>
+    group_by(model, metric) |>
+    summarise(
+      bootstrap_se = sd(difference, na.rm = TRUE),
+      lower_95 = quantile(
+        difference, 0.025, na.rm = TRUE, names = FALSE
+      ),
+      upper_95 = quantile(
+        difference, 0.975, na.rm = TRUE, names = FALSE
+      ),
+      .groups = "drop"
+    ) |>
+    left_join(observed_differences, by = c("model", "metric")) |>
+    mutate(
+      reference_model = reference_model,
+      lower_is_better = metric %in% c(
+        "negative_log_score", "MAE", "RMSE",
+        "zero_brier", "tail_brier"
+      )
+    ) |>
+    select(
+      model, reference_model, metric, difference,
+      bootstrap_se, lower_95, upper_95, lower_is_better
+    )
+
+  list(
+    observed = observed,
+    bootstrap_estimates = bootstrap_estimates,
+    model_intervals = model_intervals,
+    difference_intervals = difference_intervals
+  )
+}
+```
+
+
+## Extract fitted model components
+
+The `countreg` likelihood uses the first model coefficients for the systematic count component and appends transformed distributional parameters. The package prediction method returns the expected count; for the Poisson-lognormal model, this includes the required lognormal mean adjustment. The `likelihood_mean` retained below is the parameter passed to the package PMF during likelihood evaluation, while `marginal_mean` is the expected count returned by `predict()`.
+
+```{r model-component-helpers}
+extract_countreg_components <- function(object, newdata) {
+  if (!inherits(object, "flexCountReg")) {
+    stop("object must inherit from 'flexCountReg'.")
+  }
+
+  model <- object$model
+  data <- as.data.frame(newdata)
+
+  if (!is.null(model$underreport_formula)) {
+    stop("The current comparison helpers do not support underreporting models.")
+  }
+
+  fixed_terms <- stats::delete.response(stats::terms(model$formula))
+  X <- as.matrix(modelr::model_matrix(data, fixed_terms))
+  coefficients <- as.numeric(model$estimate)
+  coefficient_names <- names(model$estimate)
+  n_beta <- ncol(X)
+
+  if (length(coefficients) < n_beta) {
+    stop("The fitted coefficient vector is shorter than the fixed-effect model matrix.")
+  }
+
+  beta <- coefficients[seq_len(n_beta)]
+  names(beta) <- colnames(X)
+
+  offset_value <- rep(0, nrow(data))
+  if (!is.null(model$offset)) {
+    offset_names <- as.character(model$offset)
+    assert_columns(data, offset_names)
+    offset_value <- rowSums(as.matrix(data[, offset_names, drop = FALSE]))
+  }
+
+  likelihood_mean <- exp(as.vector(X %*% beta) + offset_value)
+
+  params <- model$params %||% flexCountReg:::get_params(model$family)
+  index <- n_beta
+  alpha <- NULL
+  sigma <- NULL
+
+  if (length(params) >= 1L && !is.null(params[[1]])) {
+    if (!is.null(model$dis_param_formula_1)) {
+      Z1 <- as.matrix(modelr::model_matrix(data, model$dis_param_formula_1))
+      n_alpha <- ncol(Z1)
+      alpha_beta <- coefficients[index + seq_len(n_alpha)]
+      index <- index + n_alpha
+      alpha <- exp(as.vector(Z1 %*% alpha_beta))
+    } else {
+      index <- index + 1L
+      alpha <- rep(exp(coefficients[index]), nrow(data))
+    }
+  }
+
+  if (length(params) >= 2L && !is.null(params[[2]])) {
+    if (!is.null(model$dis_param_formula_2)) {
+      Z2 <- as.matrix(modelr::model_matrix(data, model$dis_param_formula_2))
+      n_sigma <- ncol(Z2)
+      sigma_beta <- coefficients[index + seq_len(n_sigma)]
+      index <- index + n_sigma
+      sigma <- exp(as.vector(Z2 %*% sigma_beta))
+    } else {
+      index <- index + 1L
+      sigma <- rep(exp(coefficients[index]), nrow(data))
+    }
+  }
+
+  marginal_mean <- as.numeric(stats::predict(object, newdata = data))
+
+  # HSM-style multi-year windows (see build_window_data()). A window row
+  # carries the sum of the annual SPF means over the location's observed years.
+  # The window is then treated as one observation period, so every PMF,
+  # posterior, and BLP calculation downstream uses the window mean together
+  # with the (annual) fitted dispersion parameters, exactly as the HSM applies
+  # the annual overdispersion parameter to summed annual SPF predictions.
+  window_columns <- c(".window_likelihood_mean", ".window_marginal_mean")
+  if (all(window_columns %in% names(data))) {
+    likelihood_mean <- as.numeric(data$.window_likelihood_mean)
+    marginal_mean <- as.numeric(data$.window_marginal_mean)
+  }
+
+  list(
+    family = model$family,
+    coefficients = coefficients,
+    coefficient_names = coefficient_names,
+    beta = beta,
+    X = X,
+    likelihood_mean = likelihood_mean,
+    marginal_mean = marginal_mean,
+    alpha = alpha,
+    sigma = sigma,
+    ndraws = model$ndraws %||% DEFAULT_NDRAWS,
+    model = model
+  )
+}
+
+canonical_family_parameters <- function(components) {
+  family <- components$family
+  alpha <- components$alpha
+  sigma <- components$sigma
+
+  switch(
+    family,
+    GP1 = list(phi = alpha - 1),
+    GP2 = list(alpha = alpha - 1),
+    NBP = list(alpha = alpha, p = sigma),
+    SI = list(gamma = log(alpha), sigma = sigma),
+    COM = list(nu = alpha),
+    PLN = list(sigma = alpha),
+    PIG2 = list(eta = alpha),
+    NB1 = list(alpha = alpha),
+    NB2 = list(alpha = alpha),
+    list(alpha = alpha, sigma = sigma)
+  )
+}
+```
+
+## Marginal PMF and predictive distribution helpers
+
+```{r pmf-helpers}
+# Use one common deterministic Halton sequence for all predictive PMF evaluations.
+validation_haltons <- as.numeric(
+  randtoolbox::halton(n = PMF_NDRAWS, dim = 1, normal = FALSE)
+)
+validation_normed_haltons <- stats::qnorm(validation_haltons)
+
+model_pmf <- function(object, newdata, y) {
+  components <- extract_countreg_components(object, newdata)
+
+  n <- nrow(newdata)
+  y <- rep_len(as.integer(y), n)
+
+  probability_function <- flexCountReg:::get_probFunc(
+    components$family
+  )
+
+  if (is.null(probability_function)) {
+    stop(
+      "No package PMF function was found for family ",
+      components$family,
+      "."
+    )
+  }
+
+  pmf_engine <- if (
+    identical(components$family, "PLN")
+  ) {
+    "poilog"
+  } else {
+    "halton"
+  }
+
+  probabilities <- probability_function(
+    y = y,
+    predicted = components$likelihood_mean,
+    alpha = components$alpha,
+    sigma = components$sigma,
+    haltons = validation_haltons,
+    normed_haltons = validation_normed_haltons,
+    engine = "halton"
+  )
+
+  probabilities <- as.numeric(probabilities)
+
+  if (length(probabilities) != n) {
+    stop(
+      "PMF length mismatch for family `",
+      components$family,
+      "`: expected ",
+      n,
+      " probabilities but received ",
+      length(probabilities),
+      "."
+    )
+  }
+
+  invalid <- !is.finite(probabilities) |
+    probabilities < 0 |
+    probabilities > 1
+
+  if (any(invalid)) {
+    stop(
+      "Invalid PMF values for family `",
+      components$family,
+      "`: ",
+      sum(invalid),
+      " probabilities were nonfinite or outside [0, 1]."
+    )
+  }
+
+  probabilities
+}
+
+model_log_pmf <- function(object, newdata, y) {
+  log(pmax(model_pmf(object, newdata, y), PROBABILITY_FLOOR))
+}
+
+probability_matrix <- function(object, newdata, max_count) {
+  support <- 0:as.integer(max_count)
+  matrix_values <- vapply(
+    support,
+    function(k) model_pmf(object, newdata, rep(k, nrow(newdata))),
+    numeric(nrow(newdata))
+  )
+  colnames(matrix_values) <- as.character(support)
+  matrix_values
+}
+
+adaptive_probability_moments <- function(
+    object,
+    newdata,
+    initial_support = PMF_INITIAL_SUPPORT,
+    max_support = PMF_MAX_SUPPORT,
+    tolerance = PMF_MASS_TOLERANCE) {
+
+  support_max <- max(as.integer(initial_support), 5L)
+
+  repeat {
+    probability <- probability_matrix(object, newdata, support_max)
+    row_mass <- rowSums(probability, na.rm = TRUE)
+    max_tail <- max(pmax(0, 1 - row_mass), na.rm = TRUE)
+
+    if (max_tail <= tolerance || support_max >= max_support) break
+    support_max <- min(max_support, as.integer(ceiling(support_max * 1.5 + 5)))
+  }
+
+  support <- 0:support_max
+  mean_value <- as.vector(probability %*% support)
+  second_moment <- as.vector(probability %*% (support^2))
+  variance_value <- pmax(0, second_moment - mean_value^2)
+
+  tibble(
+    pmf_mean = mean_value,
+    pmf_variance = variance_value,
+    retained_mass = rowSums(probability, na.rm = TRUE),
+    support_max = support_max
+  )
+}
+
+predictive_cdf_bounds <- function(object, newdata, y) {
+  y <- as.integer(y)
+  max_y <- max(y, na.rm = TRUE)
+  probability <- probability_matrix(object, newdata, max_y)
+  cumulative <- t(apply(probability, 1, cumsum))
+  row_index <- seq_len(nrow(newdata))
+
+  upper <- cumulative[cbind(row_index, y + 1L)]
+  lower <- ifelse(
+    y == 0L,
+    0,
+    cumulative[cbind(row_index, y)]
+  )
+
+  tibble(lower = lower, upper = upper)
+}
+```
+
+## Fitting helpers
+
+```{r fitting-helpers}
+fit_count_model <- function(
+    formula,
+    data,
+    family,
+    methods = specification$method,
+    ndraws = DEFAULT_NDRAWS,
+    max_iterations = MAX_ITERATIONS,
+    engine = "halton",
+    verbose = FALSE,
+    run_pmf_audit = TRUE,
+    pmf_audit_max_count = NULL,
+    pmf_audit_tolerance = 1e-8) {
+
+  attempts <- vector("list", length(methods))
+  names(attempts) <- methods
+
+  best_object <- NULL
+  best_log_likelihood <- -Inf
+
+  # Determine the response directly from the supplied formula.
+  response_name <- all.vars(formula)[1L]
+
+  # Standard result used when a PMF audit cannot be completed.
+  failed_pmf_summary <- function(message) {
+    tibble::tibble(
+      pass = FALSE,
+      checked_support_maximum = NA_integer_,
+      nonfinite_count = NA_integer_,
+      out_of_range_count = NA_integer_,
+      partial_mass_violations = NA_integer_,
+      event_bound_violations = NA_integer_,
+      maximum_partial_mass = NA_real_,
+      maximum_probability = NA_real_,
+      audit_error = as.character(message)
+    )
+  }
+
+  for (method in methods) {
+    start_time <- Sys.time()
+
+    # --------------------------------------------------------------
+    # Fit one optimization attempt
+    # --------------------------------------------------------------
+
+    fit <- tryCatch(
+      flexCountReg::countreg(
+        formula = formula,
+        data = data,
+        family = family,
+        verbose = verbose,
+        method = method,
+        max.iters = max_iterations,
+        ndraws = ndraws,
+        engine = "halton"
+      ),
+      error = function(e) e
+    )
+
+    elapsed <- as.numeric(
+      difftime(
+        Sys.time(),
+        start_time,
+        units = "secs"
+      )
+    )
+
+    # --------------------------------------------------------------
+    # Optimization produced an error
+    # --------------------------------------------------------------
+
+    if (inherits(fit, "error")) {
+      attempts[[method]] <- tibble::tibble(
+        family = family,
+        method = method,
+        basic_usable = FALSE,
+        pmf_pass = FALSE,
+        usable = FALSE,
+        log_likelihood = NA_real_,
+        elapsed_seconds = elapsed,
+        convergence_code = NA_integer_,
+        convergence_message = conditionMessage(fit),
+        checked_support_maximum = NA_integer_,
+        nonfinite_count = NA_integer_,
+        out_of_range_count = NA_integer_,
+        partial_mass_violations = NA_integer_,
+        event_bound_violations = NA_integer_,
+        maximum_partial_mass = NA_real_,
+        maximum_probability = NA_real_,
+        pmf_audit_error = "Model fitting failed before the PMF audit."
+      )
+
+      next
+    }
+
+    # --------------------------------------------------------------
+    # Basic convergence and object checks
+    # --------------------------------------------------------------
+
+    convergence <- extract_convergence_information(fit)
+
+    basic_usable <-
+      is_usable_countreg_fit(fit) &&
+      isTRUE(convergence$accepted_code)
+
+    log_likelihood <- tryCatch(
+      as.numeric(fit$model$maximum)[1L],
+      error = function(e) NA_real_
+    )
+
+    if (!is.finite(log_likelihood)) {
+      basic_usable <- FALSE
+    }
+
+    # --------------------------------------------------------------
+    # PMF coherence audit
+    # --------------------------------------------------------------
+
+    if (basic_usable && isTRUE(run_pmf_audit)) {
+      pmf_audit <- tryCatch(
+        pmf_coherence_check(
+          object = fit,        # This replaces `fitted_model`
+          data = data,
+          response = response_name,
+          maximum_checked_count = pmf_audit_max_count,
+          tolerance = pmf_audit_tolerance
+        ),
+        error = function(e) {
+          list(
+            pass = FALSE,
+            summary = failed_pmf_summary(
+              conditionMessage(e)
+            )
+          )
+        }
+      )
+
+      pmf_summary <- pmf_audit$summary |>
+        dplyr::slice(1L)
+
+      # Successful audits normally have no audit_error column.
+      if (!"audit_error" %in% names(pmf_summary)) {
+        pmf_summary$audit_error <- NA_character_
+      }
+
+      pmf_pass <- isTRUE(pmf_audit$pass)
+    } else if (basic_usable && !isTRUE(run_pmf_audit)) {
+      pmf_summary <- tibble::tibble(
+        pass = TRUE,
+        checked_support_maximum = NA_integer_,
+        nonfinite_count = NA_integer_,
+        out_of_range_count = NA_integer_,
+        partial_mass_violations = NA_integer_,
+        event_bound_violations = NA_integer_,
+        maximum_partial_mass = NA_real_,
+        maximum_probability = NA_real_,
+        audit_error = "PMF audit was disabled."
+      )
+
+      pmf_pass <- TRUE
+    } else {
+      pmf_summary <- failed_pmf_summary(
+        "PMF audit was not run because the basic fit checks failed."
+      )
+
+      pmf_pass <- FALSE
+    }
+
+    # A model is usable only when both stages pass.
+    usable <- basic_usable && pmf_pass
+
+    # --------------------------------------------------------------
+    # Record the attempt
+    # --------------------------------------------------------------
+
+    attempts[[method]] <- tibble::tibble(
+      family = family,
+      method = method,
+      basic_usable = basic_usable,
+      pmf_pass = pmf_pass,
+      usable = usable,
+
+      # Retain the reported likelihood even for a rejected fit.
+      # This is useful for diagnosing implausibly large likelihoods.
+      log_likelihood = log_likelihood,
+
+      elapsed_seconds = elapsed,
+      convergence_code =
+        convergence$convergence_code[[1L]],
+      convergence_message =
+        convergence$convergence_message[[1L]],
+
+      checked_support_maximum =
+        pmf_summary$checked_support_maximum[[1L]],
+
+      nonfinite_count =
+        pmf_summary$nonfinite_count[[1L]],
+
+      out_of_range_count =
+        pmf_summary$out_of_range_count[[1L]],
+
+      partial_mass_violations =
+        pmf_summary$partial_mass_violations[[1L]],
+
+      event_bound_violations =
+        pmf_summary$event_bound_violations[[1L]],
+
+      maximum_partial_mass =
+        pmf_summary$maximum_partial_mass[[1L]],
+
+      maximum_probability =
+        pmf_summary$maximum_probability[[1L]],
+
+      pmf_audit_error =
+        pmf_summary$audit_error[[1L]]
+    )
+
+    # --------------------------------------------------------------
+    # Select the best attempt only among coherent fits
+    # --------------------------------------------------------------
+
+    if (
+      usable &&
+      is.finite(log_likelihood) &&
+      log_likelihood > best_log_likelihood
+    ) {
+      best_object <- fit
+      best_log_likelihood <- log_likelihood
+    }
+  }
+
+  list(
+    model = best_object,
+    attempts = dplyr::bind_rows(attempts)
+  )
+}
+
+model_fit_statistics <- function(object, model_name) {
+  if (is.null(object) || !inherits(object, "flexCountReg")) {
+    stop("`object` must be a fitted flexCountReg object.")
+  }
+
+  fit <- object$model
+
+  if (is.null(fit$estimate) || is.null(fit$maximum)) {
+    stop("The fitted object does not contain parameter estimates or a log likelihood.")
+  }
+
+  n <- nrow(object$data)
+  k <- length(fit$estimate)
+  log_likelihood <- as.numeric(fit$maximum)[1L]
+  convergence <- extract_convergence_information(object)
+
+  # flexCountReg currently stores the family in fit$family.
+  # fit$model is retained as a fallback for compatibility with other versions.
+  family_name <- fit$family %||% fit$model %||% NA_character_
+  family_name <- as.character(family_name)[1L]
+
+  tibble::tibble(
+    model = as.character(model_name),
+    family = family_name,
+    n = n,
+    parameters = k,
+    log_likelihood = log_likelihood,
+    AIC = flexCountReg::myAIC(log_likelihood, k),
+    BIC = flexCountReg::myBIC(log_likelihood, k, n),
+    convergence_code = convergence$convergence_code[[1L]],
+    convergence_message = convergence$convergence_message[[1L]]
+  )
+}
+```
+
+## Predictive validation helpers
+
+```{r validation-helpers}
+validation_metrics <- function(object, model_name, data,
+                               outcome = "Total_crashes") {
+  y <- data[[outcome]]
+  mu <- as.numeric(predict(object, newdata = data))
+  p_observed <- model_pmf(object, data, y)
+  p0 <- model_pmf(object, data, 0L)
+
+  lower_tail_probability <- Reduce(
+    `+`,
+    lapply(
+      0:(TAIL_THRESHOLD - 1L),
+      function(k) model_pmf(object, data, k)
+    )
+  )
+  p_tail <- pmax(0, pmin(1, 1 - lower_tail_probability))
+
+  observed_total <- sum(y)
+  predicted_total <- sum(mu)
+
+  tibble(
+    model = model_name,
+    n = length(y),
+    observed_total = observed_total,
+    predicted_total = predicted_total,
+    observed_to_expected = safe_divide(observed_total, predicted_total),
+    expected_to_observed = safe_divide(predicted_total, observed_total),
+    mean_bias = mean(mu - y),
+    MAE = flexCountReg::mae(y, mu),
+    RMSE = flexCountReg::rmse(y, mu),
+    mean_log_predictive_density = mean(
+      log(pmax(p_observed, PROBABILITY_FLOOR))
+    ),
+    negative_log_score = -mean(
+      log(pmax(p_observed, PROBABILITY_FLOOR))
+    ),
+    observed_zero_rate = mean(y == 0),
+    predicted_zero_rate = mean(p0),
+    zero_rate_error = mean(p0) - mean(y == 0),
+    zero_brier = mean((as.integer(y == 0) - p0)^2),
+    observed_tail_rate = mean(y >= TAIL_THRESHOLD),
+    predicted_tail_rate = mean(p_tail),
+    tail_rate_error = mean(p_tail) - mean(y >= TAIL_THRESHOLD),
+    tail_brier = mean((as.integer(y >= TAIL_THRESHOLD) - p_tail)^2)
+  )
+}
+
+prediction_level_data <- function(
+    object,
+    model_name,
+    data,
+    outcome = "Total_crashes") {
+
+  y <- as.integer(data[[outcome]])
+  mu <- as.numeric(
+    predict(object, newdata = data)
+  )
+
+  lower_support_probabilities <- lapply(
+    0:(TAIL_THRESHOLD - 1L),
+    function(k) {
+      model_pmf(
+        object = object,
+        newdata = data,
+        y = k
+      )
+    }
+  )
+
+  p_zero <- lower_support_probabilities[[1L]]
+
+  p_tail <- 1 - Reduce(
+    `+`,
+    lower_support_probabilities
+  )
+
+  p_observed <- model_pmf(
+    object = object,
+    newdata = data,
+    y = y
+  )
+
+  tibble::tibble(
+    ID = data$ID,
+    Year = data$Year,
+    y = y,
+    model = model_name,
+    mu = mu,
+    p_zero = p_zero,
+    p_tail = pmax(0, pmin(1, p_tail)),
+    log_probability_observed = log(
+      pmax(
+        p_observed,
+        PROBABILITY_FLOOR
+      )
+    )
+  )
+}
+
+calibration_table <- function(prediction_data, groups = CALIBRATION_GROUPS) {
+  prediction_data |>
+    group_by(model) |>
+    mutate(risk_group = dplyr::ntile(mu, groups)) |>
+    group_by(model, risk_group) |>
+    summarise(
+      n = n(),
+      observed_mean = mean(y),
+      predicted_mean = mean(mu),
+      observed_zero_rate = mean(y == 0),
+      predicted_zero_rate = mean(p_zero),
+      observed_tail_rate = mean(y >= TAIL_THRESHOLD),
+      predicted_tail_rate = mean(p_tail),
+      .groups = "drop"
+    )
+}
+
+rootogram_data <- function(object, model_name, data, outcome = "Total_crashes") {
+  max_count <- max(data[[outcome]], na.rm = TRUE)
+  support <- 0:max_count
+  observed <- tabulate(data[[outcome]] + 1L, nbins = max_count + 1L)
+  expected <- vapply(
+    support,
+    function(k) sum(model_pmf(object, data, k), na.rm = TRUE),
+    numeric(1)
+  )
+
+  tibble(
+    model = model_name,
+    count = support,
+    observed = observed,
+    expected = expected
+  )
+}
+```
+
+## Empirical Bayes and best-linear-prediction helpers
+
+```{r eb-helpers}
+pmf_ratio_posterior <- function(object, data, y) {
+  y <- as.integer(y)
+  log_fy <- model_log_pmf(object, data, y)
+  log_fy1 <- model_log_pmf(object, data, y + 1L)
+  log_fy2 <- model_log_pmf(object, data, y + 2L)
+
+  posterior_mean <- (y + 1) * exp(log_fy1 - log_fy)
+  posterior_second <- (y + 1) * (y + 2) * exp(log_fy2 - log_fy)
+  posterior_variance <- pmax(0, posterior_second - posterior_mean^2)
+
+  tibble(
+    eb_mean = posterior_mean,
+    eb_variance = posterior_variance
+  )
+}
+
+analytic_marginal_variance <- function(object, data) {
+  components <- extract_countreg_components(object, data)
+  parameters <- canonical_family_parameters(components)
+  mu <- components$marginal_mean
+
+  variance <- switch(
+    components$family,
+    POISSON = mu,
+    NB1 = mu + parameters$alpha * mu,
+    NB2 = mu + parameters$alpha * mu^2,
+    NBP = mu + parameters$alpha * mu^(parameters$p),
+    PIG1 = mu + parameters$alpha * mu,
+    PIG2 = mu + parameters$eta * mu^2,
+    PLN = mu + mu^2 * (exp(parameters$sigma^2) - 1),
+    GP1 = mu * (1 + parameters$phi)^2,
+    GP2 = mu * (1 + parameters$alpha * mu)^2,
+    rep(NA_real_, length(mu))
+  )
+
+  variance
+}
+
+marginal_variance_for_blp <- function(object, data) {
+  variance <- analytic_marginal_variance(object, data)
+  missing <- !is.finite(variance)
+
+  if (any(missing)) {
+    moments <- adaptive_probability_moments(object, data)
+    variance[missing] <- moments$pmf_variance[missing]
+  }
+
+  variance
+}
+
+mixed_poisson_blp <- function(object, data, y) {
+  # Use the component extractor rather than predict() so that HSM window rows
+  # (summed annual means) are handled consistently with the posterior.
+  mu <- extract_countreg_components(object, data)$marginal_mean
+  variance_y <- marginal_variance_for_blp(object, data)
+  weight_mu <- safe_divide(mu, variance_y)
+
+  tibble(
+    blp = weight_mu * mu + (1 - weight_mu) * y,
+    blp_weight_mu = weight_mu,
+    marginal_variance = variance_y
+  )
+}
+
+is_positive_mixed_poisson_fit <- function(object, data) {
+  components <- extract_countreg_components(object, data)
+  parameters <- canonical_family_parameters(components)
+
+  if (components$family %in% c(
+    "NB1", "NB2", "NBP", "PLN", "PGE", "PIG1", "PIG2", "PIG",
+    "PL", "PLG", "PLL", "PW", "SI", "GW"
+  )) return(TRUE)
+
+  if (components$family == "GP1") return(all(parameters$phi >= 0, na.rm = TRUE))
+  if (components$family == "GP2") return(all(parameters$alpha >= 0, na.rm = TRUE))
+  if (components$family == "COM") return(all(parameters$nu < 1, na.rm = TRUE))
+  if (components$family == "POISSON") return(TRUE)
+
+  FALSE
+}
+
+pig2_closed_form_posterior <- function(object, data, y) {
+  components <- extract_countreg_components(object, data)
+  parameters <- canonical_family_parameters(components)
+  mu <- components$marginal_mean
+  eta <- parameters$eta
+  z <- sqrt(1 + 2 * eta * mu) / eta
+
+  bessel_ratio <- function(order_numerator, order_denominator, argument) {
+    mapply(
+      function(nu_num, nu_den, x) {
+        numerator <- besselK(x, nu_num, expon.scaled = TRUE)
+        denominator <- besselK(x, nu_den, expon.scaled = TRUE)
+        numerator / denominator
+      },
+      order_numerator,
+      order_denominator,
+      argument,
+      SIMPLIFY = TRUE,
+      USE.NAMES = FALSE
+    )
+  }
+
+  ratio_1 <- bessel_ratio(y + 0.5, y - 0.5, z)
+  ratio_2 <- bessel_ratio(y + 1.5, y - 0.5, z)
+
+  posterior_mean <- mu / sqrt(1 + 2 * eta * mu) * ratio_1
+  posterior_second <- mu^2 / (1 + 2 * eta * mu) * ratio_2
+
+  tibble(
+    closed_mean = posterior_mean,
+    closed_variance = pmax(0, posterior_second - posterior_mean^2)
+  )
+}
+
+gp2_borel_posterior <- function(object, data, y) {
+  components <- extract_countreg_components(object, data)
+  parameters <- canonical_family_parameters(components)
+  mu <- components$marginal_mean
+  alpha <- parameters$alpha
+
+  if (any(alpha < 0, na.rm = TRUE)) {
+    stop("The Borel-cluster calculations in this file require nonnegative GP2 dependence.")
+  }
+
+  theta <- mu / (1 + alpha * mu)
+  xi <- alpha * mu / (1 + alpha * mu)
+
+  positive <- y >= 1L
+  p_primary <- rep(NA_real_, length(y))
+  p_primary[positive] <- theta[positive] /
+    (theta[positive] + xi[positive] * y[positive])
+
+  expected_n <- ifelse(
+    y == 0L,
+    0,
+    1 + (y - 1) * p_primary
+  )
+
+  variance_n <- ifelse(
+    y <= 1L,
+    0,
+    (y - 1) * p_primary * (1 - p_primary)
+  )
+
+  posterior_mean <- expected_n / (1 - xi)
+  posterior_variance <- variance_n / (1 - xi)^2
+
+  # BLP for the Borel target under the compound-Poisson hierarchy.
+  weight_mu <- alpha * mu / (1 + alpha * mu)
+  blp <- weight_mu * mu + (1 - weight_mu) * y
+
+  tibble(
+    eb_mean = posterior_mean,
+    eb_variance = posterior_variance,
+    blp = blp,
+    blp_weight_mu = weight_mu,
+    marginal_variance = mu * (1 + alpha * mu)^2
+  )
+}
+
+cmp_unit_gap_posterior <- function(object, data, y, nodes = COM_QUADRATURE_NODES) {
+  components <- extract_countreg_components(object, data)
+  parameters <- canonical_family_parameters(components)
+  mu <- components$marginal_mean
+  nu <- parameters$nu
+
+  purrr::pmap_dfr(
+    list(y = as.integer(y), mu = mu, nu = nu),
+    function(y, mu, nu) {
+      lambda <- flexCountReg:::find_lambda_cpp(mu = mu, nu = nu)
+      quadrature <- statmod::gauss.quad.prob(
+        n = nodes,
+        dist = "gamma",
+        alpha = y + 1,
+        beta = lambda
+      )
+      conditional_means <- vapply(
+        quadrature$nodes,
+        function(s) flexCountReg:::com_expect_cpp(s, nu + 1),
+        numeric(1)
+      )
+      posterior_mean <- sum(quadrature$weights * conditional_means)
+      posterior_second <- sum(quadrature$weights * conditional_means^2)
+
+      tibble(
+        eb_mean = posterior_mean,
+        eb_variance = pmax(0, posterior_second - posterior_mean^2)
+      )
+    }
+  )
+}
+
+compute_model_eb <- function(object, model_name, data, outcome = "Total_crashes") {
+  y <- as.integer(data[[outcome]])
+  components <- extract_countreg_components(object, data)
+  parameters <- canonical_family_parameters(components)
+  mu <- components$marginal_mean
+  family <- components$family
+
+  identifiers <- tibble(
+    ID = data$ID,
+    Year = data$Year,
+    y = y,
+    mu = mu,
+    model = model_name
+  )
+
+  if (family == "POISSON") {
+    return(
+      bind_cols(
+        identifiers,
+        tibble(
+          target = "Degenerate Poisson expected frequency",
+          eb_mean = mu,
+          eb_variance = 0,
+          blp = mu,
+          blp_weight_mu = 1,
+          marginal_variance = mu,
+          mechanical_poisson_estimate = NA_real_
+        )
+      )
+    )
+  }
+
+  if (family == "GP2" && all(parameters$alpha >= 0, na.rm = TRUE)) {
+    poisson_rate <- pmf_ratio_posterior(object, data, y)
+    poisson_blp <- mixed_poisson_blp(object, data, y)
+    borel <- gp2_borel_posterior(object, data, y)
+
+    return(
+      bind_rows(
+        bind_cols(
+          identifiers,
+          tibble(target = "GP2 latent Poisson rate"),
+          poisson_rate,
+          poisson_blp,
+          tibble(mechanical_poisson_estimate = NA_real_)
+        ),
+        bind_cols(
+          identifiers,
+          tibble(target = "GP2 Borel-cluster expected frequency"),
+          borel,
+          tibble(mechanical_poisson_estimate = NA_real_)
+        )
+      )
+    )
+  }
+
+  if (family == "COM") {
+    nu <- parameters$nu
+
+    if (all(nu < 1, na.rm = TRUE)) {
+      posterior <- pmf_ratio_posterior(object, data, y)
+      blp <- mixed_poisson_blp(object, data, y)
+      return(
+        bind_cols(
+          identifiers,
+          tibble(target = "COM-Poisson latent Poisson rate"),
+          posterior,
+          blp,
+          tibble(mechanical_poisson_estimate = NA_real_)
+        )
+      )
+    }
+
+    if (all(abs(nu - 1) < 1e-6, na.rm = TRUE)) {
+      return(
+        bind_cols(
+          identifiers,
+          tibble(
+            target = "Degenerate Poisson expected frequency",
+            eb_mean = mu,
+            eb_variance = 0,
+            blp = mu,
+            blp_weight_mu = 1,
+            marginal_variance = mu,
+            mechanical_poisson_estimate = NA_real_
+          )
+        )
+      )
+    }
+
+    if (all(nu > 1, na.rm = TRUE) && RUN_COM_UNIT_GAP_EB) {
+      posterior <- cmp_unit_gap_posterior(object, data, y)
+      marginal_variance <- marginal_variance_for_blp(object, data)
+      poisson_weight <- safe_divide(mu, marginal_variance)
+      mechanical <- poisson_weight * mu + (1 - poisson_weight) * y
+
+      return(
+        bind_cols(
+          identifiers,
+          tibble(target = "COM unit-gap conditional mean"),
+          posterior,
+          tibble(
+            blp = NA_real_,
+            blp_weight_mu = NA_real_,
+            marginal_variance = marginal_variance,
+            mechanical_poisson_estimate = mechanical
+          )
+        )
+      )
+    }
+  }
+
+  if (is_positive_mixed_poisson_fit(object, data)) {
+    posterior <- pmf_ratio_posterior(object, data, y)
+    blp <- mixed_poisson_blp(object, data, y)
+
+    return(
+      bind_cols(
+        identifiers,
+        tibble(target = paste0(model_name, " latent Poisson rate")),
+        posterior,
+        blp,
+        tibble(mechanical_poisson_estimate = NA_real_)
+      )
+    )
+  }
+
+  warning("No hierarchy-specific EB calculation was assigned to model ", model_name, ".")
+  NULL
+}
+
+# -------------------------------------------------------------------------
+# HSM (AASHTO, 2010) multi-year EB windows
+# -------------------------------------------------------------------------
+# The HSM combines years by (i) predicting each year with the annual SPF,
+# (ii) summing the annual predictions and the observed crashes over the
+# location's observation window, and (iii) applying EB once to the totals with
+# the annual overdispersion parameter:
+#
+#   N_expected = w * sum_t N_spf,t + (1 - w) * sum_t N_obs,t,
+#   w = 1 / (1 + k * sum_t N_spf,t).
+#
+# build_window_data() collapses annual records to one row per location. The
+# covariates of the first year are retained only so that the fitted model's
+# design and dispersion matrices can be built; the window means are passed
+# through the `.window_*` columns read by extract_countreg_components().
+# Every hierarchy is therefore evaluated with the window as its observation
+# period. For NB2 this reproduces the HSM formula exactly; for mixtures with a
+# constant mixing distribution (NB2, PIG2, Poisson-lognormal, Sichel) it is the
+# shared-site-effect posterior for the window total.
+build_window_data <- function(object, data, outcome = "Total_crashes") {
+  data <- as.data.frame(data)
+  components <- extract_countreg_components(object, data)
+
+  dispersion_check <- tibble(
+    ID = data$ID,
+    alpha = components$alpha %||% rep(NA_real_, nrow(data)),
+    sigma = components$sigma %||% rep(NA_real_, nrow(data))
+  ) |>
+    group_by(ID) |>
+    summarise(
+      alpha_range = diff(range(alpha)),
+      sigma_range = diff(range(sigma)),
+      .groups = "drop"
+    )
+
+  if (any(dispersion_check$alpha_range > 1e-10, na.rm = TRUE) ||
+      any(dispersion_check$sigma_range > 1e-10, na.rm = TRUE)) {
+    stop(
+      "Dispersion parameters vary within a location; an HSM window ",
+      "requires a common dispersion parameter across the window's years."
+    )
+  }
+
+  annual <- data |>
+    mutate(
+      .annual_likelihood_mean = components$likelihood_mean,
+      .annual_marginal_mean = components$marginal_mean,
+      .year_numeric = as.integer(as.character(Year))
+    )
+
+  window_totals <- annual |>
+    group_by(ID) |>
+    summarise(
+      years = n_distinct(Year),
+      first_year = min(.year_numeric),
+      last_year = max(.year_numeric),
+      .window_likelihood_mean = sum(.annual_likelihood_mean),
+      .window_marginal_mean = sum(.annual_marginal_mean),
+      .window_outcome = sum(.data[[outcome]]),
+      .groups = "drop"
+    )
+
+  annual |>
+    group_by(ID) |>
+    slice_min(.year_numeric, n = 1L, with_ties = FALSE) |>
+    ungroup() |>
+    select(-c(.annual_likelihood_mean, .annual_marginal_mean, .year_numeric)) |>
+    select(-any_of(c("years", "first_year", "last_year"))) |>
+    left_join(window_totals, by = "ID") |>
+    mutate(
+      !!outcome := as.integer(.window_outcome),
+      Year = paste0(first_year, "-", last_year)
+    ) |>
+    select(-.window_outcome) |>
+    arrange(ID)
+}
+
+compute_window_eb <- function(object, model_name, data,
+                              outcome = "Total_crashes") {
+  window_data <- build_window_data(object, data, outcome = outcome)
+  result <- compute_model_eb(object, model_name, window_data, outcome = outcome)
+  if (is.null(result)) return(NULL)
+
+  result |>
+    left_join(
+      window_data |> select(ID, years, first_year, last_year),
+      by = "ID"
+    )
+}
+```
+
+## Ranking helpers
+
+```{r}
+top_set_n <- function(values, n_select) {
+  eligible <- which(is.finite(values))
+  if (length(eligible) == 0L) return(integer())
+
+  n_select <- min(as.integer(n_select), length(eligible))
+  ranked <- eligible[order(values[eligible], decreasing = TRUE)]
+  ranked[seq_len(n_select)]
+}
+
+top_set <- function(values, proportion) {
+  eligible_n <- sum(is.finite(values))
+  n_select <- max(1L, ceiling(eligible_n * proportion))
+  top_set_n(values, n_select)
+}
+
+screening_overlap <- function(reference, comparison, proportion) {
+  reference_set <- top_set(reference, proportion)
+  comparison_set <- top_set(comparison, proportion)
+
+  if (length(reference_set) == 0L) return(NA_real_)
+  length(intersect(reference_set, comparison_set)) /
+    length(reference_set)
+}
+
+screening_overlap_n <- function(reference, comparison, n_select) {
+  reference_set <- top_set_n(reference, n_select)
+  comparison_set <- top_set_n(comparison, n_select)
+
+  if (length(reference_set) == 0L) return(NA_real_)
+  length(intersect(reference_set, comparison_set)) /
+    length(reference_set)
+}
+
+pairwise_ranking_comparison <- function(location_results,
+                                        value = "eb_total") {
+  wide <- location_results |>
+    unite(method, model, target, sep = " | ", remove = FALSE) |>
+    select(ID, method, all_of(value)) |>
+    distinct() |>
+    pivot_wider(names_from = method, values_from = all_of(value))
+
+  methods <- setdiff(names(wide), "ID")
+  pairs <- combn(methods, 2, simplify = FALSE)
+
+  purrr::map_dfr(
+    pairs,
+    function(pair) {
+      x <- wide[[pair[1]]]
+      y <- wide[[pair[2]]]
+      complete <- is.finite(x) & is.finite(y)
+      x <- x[complete]
+      y <- y[complete]
+
+      tibble(
+        method_1 = pair[1],
+        method_2 = pair[2],
+        n = length(x),
+        spearman = if (length(x) > 1L) {
+          suppressWarnings(cor(x, y, method = "spearman"))
+        } else {
+          NA_real_
+        },
+        overlap_5pct = screening_overlap(x, y, 0.05),
+        overlap_10pct = screening_overlap(x, y, 0.10),
+        overlap_top10 = screening_overlap_n(x, y, 10L)
+      )
+    }
+  )
+}
+```
+
+# Preparation for real-world dataset analysis
+
+## Load and derive variables
+
+```{r load-data}
+data("washington_roads")
+
+washington_roads <- washington_roads |>
+  mutate(
+    AADT10kplus = as.integer(AADT > 10000),
+    Year = factor(Year, levels = sort(unique(Year)))
+  ) |>
+  arrange(ID, Year)
+
+required_columns <- c(
+  "ID", "Year", "AADT", "Length", "Total_crashes", "lnaadt", "lnlength",
+  "speed50", "ShouldWidth04", "Fatal_crashes", "Injury_crashes", "Animal",
+  "Rollover", "AADT10kplus"
+)
+assert_columns(washington_roads, required_columns)
+
+cat("Rows:", nrow(washington_roads), "\n")
+cat("Unique roadway locations:", n_distinct(washington_roads$ID), "\n")
+cat("Years:", paste(levels(washington_roads$Year), collapse = ", "), "\n")
+```
+
+## Data integrity checks
+
+```{r data-integrity-checks}
+duplicate_id_year <- washington_roads |>
+  count(ID, Year, name = "n") |>
+  filter(n > 1)
+
+if (nrow(duplicate_id_year) > 0L) {
+  stop("Duplicate ID-Year records were detected.")
+}
+
+count_variables <- c(
+  "Total_crashes", "Fatal_crashes", "Injury_crashes", "Animal", "Rollover"
+)
+
+invalid_counts <- washington_roads |>
+  select(all_of(count_variables)) |>
+  summarise(
+    across(
+      everything(),
+      ~ sum(!is.na(.x) & (.x < 0 | .x != floor(.x)))
+    )
+  ) |>
+  pivot_longer(everything(), names_to = "variable", values_to = "invalid_values")
+
+if (any(invalid_counts$invalid_values > 0L)) {
+  stop("At least one crash outcome contains invalid count values.")
+}
+
+log_checks <- tibble(
+  variable = c("lnaadt", "lnlength"),
+  maximum_absolute_difference = c(
+    max(abs(washington_roads$lnaadt - log(washington_roads$AADT)), na.rm = TRUE),
+    max(abs(washington_roads$lnlength - log(washington_roads$Length)), na.rm = TRUE)
+  )
+)
+
+binary_checks <- tibble(
+  variable = c("speed50", "ShouldWidth04", "AADT10kplus"),
+  valid_binary = c(
+    all(na.omit(washington_roads$speed50) %in% c(0, 1)),
+    all(na.omit(washington_roads$ShouldWidth04) %in% c(0, 1)),
+    all(na.omit(washington_roads$AADT10kplus) %in% c(0, 1))
+  )
+)
+
+missingness <- washington_roads |>
+  summarise(across(everything(), ~ sum(is.na(.x)))) |>
+  pivot_longer(everything(), names_to = "variable", values_to = "missing") |>
+  arrange(desc(missing), variable)
+
+knitr::kable(invalid_counts, caption = "Invalid count-value checks.")
+knitr::kable(log_checks, caption = "Verification of supplied logarithmic variables.")
+knitr::kable(binary_checks, caption = "Binary-variable checks.")
+knitr::kable(missingness, caption = "Missing values by variable.")
+```
+
+```{r repeated-record-structure}
+id_history <- washington_roads |>
+  count(ID, name = "annual_records") |>
+  count(annual_records, name = "locations") |>
+  arrange(annual_records)
+
+knitr::kable(
+  id_history,
+  caption = "Number of annual records contributed by each roadway location."
+)
+```
+
+## Descriptive statistics
+
+```{r descriptive-statistics}
+descriptive_variables <- c(
+  "AADT10kplus", "Animal", "Fatal_crashes", "Injury_crashes", "Rollover",
+  "Total_crashes", "Year", "lnaadt", "lnlength", "speed50"
+)
+
+summary_statistics <- washington_roads |>
+  mutate(Year = as.numeric(as.character(Year))) |>
+  select(all_of(descriptive_variables)) |>
+  pivot_longer(cols = everything(), names_to = "variable", values_to = "value") |>
+  group_by(variable) |>
+  summarise(
+    n = sum(!is.na(value)),
+    mean = mean(value, na.rm = TRUE),
+    sd = sd(value, na.rm = TRUE),
+    min = min(value, na.rm = TRUE),
+    max = max(value, na.rm = TRUE),
+    perc_zero = mean(value == 0, na.rm = TRUE) * 100,
+    skewness = moments::skewness(value, na.rm = TRUE),
+    kurtosis = moments::kurtosis(value, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+knitr::kable(
+  summary_statistics,
+  digits = 4,
+  caption = "Descriptive statistics for the Washington roadway data."
+)
+
+readr::write_csv(
+  summary_statistics,
+  file.path(TABLE_DIR, "descriptive_statistics.csv")
+)
+```
+
+```{r outcome-distribution-plot, fig.cap="Distribution of annual total crashes."}
+ggplot(washington_roads, aes(x = Total_crashes)) +
+  geom_bar() +
+  scale_x_continuous(breaks = 0:max(washington_roads$Total_crashes)) +
+  labs(x = "Annual total crashes", y = "Segment-year observations") +
+  theme_minimal()
+
+ggsave(
+  file.path(FIGURE_DIR, "total_crash_distribution.pdf"),
+  width = 8,
+  height = 5
+)
+```
+
+# Location-grouped training and validation split
+
+The primary split is performed on unique roadway IDs. Every annual record for an ID is retained in the same partition.
+
+```{r grouped-split}
+set.seed(SPLIT_SEED)
+
+location_ids <- sort(unique(washington_roads$ID))
+n_training_ids <- floor(TRAIN_PROPORTION * length(location_ids))
+training_ids <- sample(location_ids, size = n_training_ids, replace = FALSE)
+
+split_map <- tibble(
+  ID = location_ids,
+  split = if_else(ID %in% training_ids, "Training", "Validation")
+)
+
+training_data <- washington_roads |>
+  semi_join(filter(split_map, split == "Training"), by = "ID") |>
+  arrange(ID, Year)
+
+validation_data <- washington_roads |>
+  semi_join(filter(split_map, split == "Validation"), by = "ID") |>
+  arrange(ID, Year)
+
+stopifnot(
+  length(intersect(unique(training_data$ID), unique(validation_data$ID))) == 0L,
+  nrow(training_data) + nrow(validation_data) == nrow(washington_roads)
+)
+
+split_counts <- bind_rows(
+  training_data |> mutate(split = "Training"),
+  validation_data |> mutate(split = "Validation")
+) |>
+  group_by(split) |>
+  summarise(
+    rows = n(),
+    locations = n_distinct(ID),
+    mean_total_crashes = mean(Total_crashes),
+    zero_rate = mean(Total_crashes == 0),
+    .groups = "drop"
+  )
+
+knitr::kable(split_counts, digits = 4, caption = "Grouped data-partition sizes.")
+
+readr::write_csv(split_map, file.path(DATA_DIR, "location_split.csv"))
+saveRDS(training_data, file.path(DATA_DIR, "training_data.rds"))
+saveRDS(validation_data, file.path(DATA_DIR, "validation_data.rds"))
+```
+
+## Split balance
+
+```{r split-balance}
+balance_variables <- c(
+  "Total_crashes", "lnaadt", "lnlength", "speed50", "AADT10kplus",
+  "ShouldWidth04"
+)
+
+split_balance <- purrr::map_dfr(
+  balance_variables,
+  function(variable) {
+    x_train <- training_data[[variable]]
+    x_validation <- validation_data[[variable]]
+
+    tibble(
+      variable = variable,
+      training_mean = mean(x_train, na.rm = TRUE),
+      validation_mean = mean(x_validation, na.rm = TRUE),
+      training_sd = sd(x_train, na.rm = TRUE),
+      validation_sd = sd(x_validation, na.rm = TRUE),
+      standardized_mean_difference = standardized_mean_difference(
+        x_train,
+        x_validation
+      )
+    )
+  }
+)
+
+knitr::kable(
+  split_balance,
+  digits = 4,
+  caption = "Training-validation balance by selected variables."
+)
+
+readr::write_csv(split_balance, file.path(TABLE_DIR, "split_balance.csv"))
+```
+
+# Grouped cross-validation folds
+
+The grouped folds are defined within the training sample and saved even when cross-validation is not run during the current rendering.
+
+```{r grouped-folds}
+set.seed(CV_SEED)
+
+shuffled_training_ids <- sample(sort(unique(training_data$ID)))
+cv_folds <- tibble(
+  ID = shuffled_training_ids,
+  fold = rep(seq_len(N_GROUPED_FOLDS), length.out = length(shuffled_training_ids))
+) |>
+  arrange(ID)
+
+fold_counts <- training_data |>
+  left_join(cv_folds, by = "ID") |>
+  group_by(fold) |>
+  summarise(
+    rows = n(),
+    locations = n_distinct(ID),
+    mean_total_crashes = mean(Total_crashes),
+    zero_rate = mean(Total_crashes == 0),
+    .groups = "drop"
+  )
+
+knitr::kable(fold_counts, digits = 4, caption = "Grouped cross-validation folds.")
+readr::write_csv(cv_folds, file.path(DATA_DIR, "grouped_cv_folds.csv"))
+```
+
+# Model specifications
+
+The user's four-variable specification is retained as the base model. A comparison is made with a model with yearly indicators to control for average differences among 2016, 2017, and 2018 without imposing a temporal latent hierarchy.
+
+```{r model-formulas}
+base_formula <-
+  Total_crashes ~ lnaadt + lnlength + speed50 + AADT10kplus
+
+primary_formula <-
+  Total_crashes ~
+    lnaadt +
+    lnlength +
+    speed50 +
+    AADT10kplus
+
+year_adjusted_formula <-
+  Total_crashes ~
+    lnaadt +
+    lnlength +
+    speed50 +
+    AADT10kplus +
+    Year
+
+shoulder_formula <-
+  Total_crashes ~ lnaadt + lnlength + speed50 + AADT10kplus +
+  ShouldWidth04 + Year
+```
+
+# Initial NB2 benchmark
+
+```{r nb2-base-model}
+nb2_base <- countreg(
+  formula = base_formula,
+  data = training_data,
+  family = "NB2",
+  verbose = FALSE,
+  method = "BFGS",
+  max.iters = MAX_ITERATIONS
+)
+
+summary(nb2_base)
+```
+
+```{r nb2-primary-model2}
+nb2_year_adjusted <- countreg(
+  formula = year_adjusted_formula,
+  data = training_data,
+  family = "NB2",
+  verbose = FALSE,
+  method = "BFGS",
+  max.iters = MAX_ITERATIONS
+)
+
+summary(nb2_year_adjusted)
+```
+
+```{r nb2-formula-comparison}
+nb2_formula_comparison <- regCompTable(
+  list(
+    "NB2: base" = nb2_base,
+    "NB2: year-adjusted" = nb2_year_adjusted
+  ),
+  tableType = "tibble"
+)
+
+knitr::kable(nb2_formula_comparison, caption = "Comparison of the two NB2 mean specifications.")
+```
+
+# Candidate count models
+
+The primary candidate set covers the model roles required by Paper I. `Poisson`, `NB1`, and `NB-P` provide benchmarks; `NB2` and `PIG2` support the moment-matched comparison; `GP2` supports alternative latent targets; and `COM` permits over- or underdispersion. The extended set adds Poisson-lognormal and Sichel models.
+
+```{r model-registry}
+model_specs <- list(
+  Poisson = list(
+    family = "POISSON",
+    ndraws = DEFAULT_NDRAWS,
+    method = "BFGS"
+  ),
+  NB1 = list(
+    family = "NB1",
+    ndraws = DEFAULT_NDRAWS,
+    method = "BFGS"
+  ),
+  NB2 = list(
+    family = "NB2",
+    ndraws = DEFAULT_NDRAWS,
+    method = "BFGS"
+  ),
+  `NB-P` = list(
+    family = "NBP",
+    ndraws = DEFAULT_NDRAWS,
+    method = "BFGS"
+  ),
+  PIG2 = list(
+    family = "PIG2",
+    ndraws = DEFAULT_NDRAWS,
+    method = "BFGS"
+  ),
+  `COM-Poisson` = list(
+    family = "COM",
+    ndraws = DEFAULT_NDRAWS,
+    method = "BHHH"
+  ),
+  GP2 = list(
+    family = "GP2",
+    ndraws = DEFAULT_NDRAWS,
+    method = "NM"
+  )
+)
+
+if (RUN_EXTENDED_MODELS) {
+  model_specs <- c(
+    model_specs,
+    list(
+      `Poisson-lognormal` = list(
+        family = "PLN",
+        ndraws = DEFAULT_NDRAWS,
+        method = "BHHH"
+      ),
+      Sichel = list(
+        family = "SI",
+        ndraws = DEFAULT_NDRAWS,
+        method = "BFGS"
+      )
+    )
+  )
+}
+
+knitr::kable(
+  tibble(
+    model = names(model_specs),
+    family = vapply(model_specs, `[[`, character(1), "family"),
+    ndraws = vapply(model_specs, `[[`, numeric(1), "ndraws"),
+    method = vapply(model_specs, `[[`, character(1), "method"),
+  ),
+  caption = "Candidate count models."
+)
+```
+Test to ensure models run
+
+```{r nb1-primary-model}
+nb1_primary <- countreg(
+  formula = primary_formula,
+  data = training_data,
+  family = "NB1",
+  verbose = FALSE,
+  method = "BFGS",
+  max.iters = MAX_ITERATIONS
+)
+
+summary(nb1_primary)
+```
+
+```{r nbp-primary-model}
+nbp_primary <- countreg(
+  formula = primary_formula,
+  data = training_data,
+  family = "NBP",
+  verbose = FALSE,
+  method = "BFGS",
+  max.iters = MAX_ITERATIONS
+)
+
+summary(nbp_primary)
+```
+
+
+```{r pig2-primary-model}
+pig2_primary <- countreg(
+  formula = primary_formula,
+  data = training_data,
+  family = "PIG2",
+  verbose = FALSE,
+  method = "BFGS",
+  max.iters = MAX_ITERATIONS
+)
+
+summary(pig2_primary)
+```
+
+
+```{r gp2-primary-model}
+gp2_primary <- countreg(
+  formula = primary_formula,
+  data = training_data,
+  family = "GP2",
+  verbose = FALSE,
+  method = "NM",
+  max.iters = MAX_ITERATIONS
+)
+
+summary(gp2_primary)
+```
+
+
+
+```{r cmp-primary-model}
+cmp_primary <- countreg(
+  formula = primary_formula,
+  data = training_data,
+  family = "COM",
+  verbose = FALSE,
+  method = "BHHH",
+  max.iters = MAX_ITERATIONS
+)
+
+summary(cmp_primary)
+```
+
+
+```{r pln-primary-model}
+pln_primary <- countreg(
+  formula = primary_formula,
+  data = training_data,
+  family = "PLN",
+  verbose = TRUE,
+  method = "BHHH",
+  max.iters = MAX_ITERATIONS,
+  engine="halton"
+)
+
+summary(pln_primary)
+```
+
+
+```{r si-primary-model}
+si_primary <- countreg(
+  formula = primary_formula,
+  data = training_data,
+  family = "SI",
+  verbose = FALSE,
+  method = "BFGS",
+  max.iters = MAX_ITERATIONS
+)
+
+summary(si_primary)
+```
+
+
+## Fit candidate models
+
+```{r fit-candidate-models, cache=TRUE}
+fit_results <- purrr::imap(
+  model_specs,
+  function(specification, model_name) {
+    message("Fitting ", model_name, "...")
+    fit_count_model(
+      formula = primary_formula,
+      data = training_data,
+      family = specification$family,
+      methods = specification$method,
+      ndraws = specification$ndraws,
+      max_iterations = MAX_ITERATIONS,
+      engine="poilog",
+      verbose = FALSE
+    )
+  }
+)
+
+fit_attempt_log <- purrr::imap_dfr(
+  fit_results,
+  function(result, model_name) {
+    result$attempts |> mutate(model = model_name, .before = 1)
+  }
+)
+
+models <- purrr::map(fit_results, "model") |>
+  purrr::compact()
+
+if (length(models) < 2L) {
+  stop("Fewer than two usable candidate models were estimated.")
+}
+
+knitr::kable(
+  fit_attempt_log,
+  digits = 4,
+  caption = "Model-estimation attempts and convergence information."
+)
+
+readr::write_csv(fit_attempt_log, file.path(TABLE_DIR, "fit_attempt_log.csv"))
+saveRDS(models, file.path(MODEL_DIR, "training_candidate_models.rds"))
+
+
+required_pmf_columns <- c(
+  "basic_usable",
+  "pmf_pass",
+  "usable",
+  "checked_support_maximum",
+  "nonfinite_count",
+  "out_of_range_count",
+  "partial_mass_violations",
+  "event_bound_violations",
+  "maximum_partial_mass",
+  "maximum_probability",
+  "pmf_audit_error"
+)
+
+missing_pmf_columns <- setdiff(
+  required_pmf_columns,
+  names(fit_attempt_log)
+)
+
+if (length(missing_pmf_columns) > 0L) {
+  stop(
+    "The PMF-audit columns are missing from fit_attempt_log: ",
+    paste(missing_pmf_columns, collapse = ", ")
+  )
+}
+
+selected_attempts <- fit_attempt_log |>
+  filter(usable)
+
+if (nrow(selected_attempts) != length(models)) {
+  stop(
+    "The number of usable audited fits does not equal the number ",
+    "of retained model objects."
+  )
+}
+
+stopifnot(
+  all(selected_attempts$basic_usable),
+  all(selected_attempts$pmf_pass),
+  all(selected_attempts$partial_mass_violations == 0L),
+  all(selected_attempts$event_bound_violations == 0L),
+  all(selected_attempts$nonfinite_count == 0L),
+  all(selected_attempts$out_of_range_count == 0L),
+  all(
+    selected_attempts$maximum_partial_mass <=
+      1 + PMF_MASS_TOLERANCE
+  )
+)
+
+
+
+```
+
+Full normalization audit
+```{r}
+full_normalization_audit <- purrr::imap_dfr(
+  models,
+  function(model, model_name) {
+    audit <- adaptive_probability_moments(
+      object = model,
+      newdata = training_data,
+      initial_support = PMF_INITIAL_SUPPORT,
+      max_support = PMF_MAX_SUPPORT,
+      tolerance = PMF_MASS_TOLERANCE
+    )
+
+    audit |>
+      summarise(
+        model = model_name,
+        observations = n(),
+        support_maximum = max(support_max),
+        minimum_retained_mass =
+          min(retained_mass),
+        maximum_retained_mass =
+          max(retained_mass),
+        maximum_absolute_mass_error =
+          max(abs(1 - retained_mass)),
+        .groups = "drop"
+      )
+  }
+)
+
+print(
+  knitr::kable(
+    full_normalization_audit,
+    digits = 12,
+    caption = paste0(
+      "Adaptive probability-normalization audit for ",
+      "the retained marginal models."
+    )
+  )
+)
+```
+
+
+# Model fit and coefficient results
+
+```{r model-fit-statistics}
+fit_statistics <- purrr::imap_dfr(models, model_fit_statistics) |>
+  arrange(AIC)
+
+knitr::kable(
+  fit_statistics,
+  digits = 3,
+  caption = "Training-sample count-model fit statistics."
+)
+
+readr::write_csv(fit_statistics, file.path(TABLE_DIR, "training_fit_statistics.csv"))
+```
+
+```{r coefficient-tables, results='asis'}
+# flexCountReg changed summary() in November 2026: it now returns a
+# `summary.flexCountReg` object whose `coefficients` element is a matrix,
+# whereas earlier versions printed the table and returned a data frame. This
+# helper accepts either form.
+coefficient_table <- function(object) {
+  invisible(
+    capture.output(
+      summary_object <- suppressWarnings(summary(object))
+    )
+  )
+
+  if (is.data.frame(summary_object)) {
+    return(tibble::as_tibble(summary_object))
+  }
+
+  if (!is.null(summary_object$coefficients)) {
+    coefficient_matrix <- as.data.frame(summary_object$coefficients)
+    return(
+      tibble::as_tibble(
+        tibble::rownames_to_column(coefficient_matrix, "parameter")
+      )
+    )
+  }
+
+  stop("Unrecognized flexCountReg summary format.")
+}
+
+coefficient_tables <- purrr::imap(
+  models,
+  function(model, model_name) {
+    coefficient_table(model) |>
+      mutate(model = model_name, .before = 1)
+  }
+)
+
+for (model_name in names(coefficient_tables)) {
+  cat("\n\n### ", model_name, " coefficient estimates\n\n", sep = "")
+  print(
+    knitr::kable(
+      coefficient_tables[[model_name]] |> select(-model),
+      digits = 5
+    )
+  )
+}
+
+readr::write_csv(
+  bind_rows(coefficient_tables),
+  file.path(TABLE_DIR, "training_coefficient_tables.csv")
+)
+```
+
+```{r}
+extract_distribution_parameter_summary <- function(object,
+                                                   model_name,
+                                                   data = training_data) {
+  components <- extract_countreg_components(object, data)
+  parameters <- canonical_family_parameters(components)
+
+  parameters <- purrr::keep(
+    parameters,
+    ~ !is.null(.x) && is.numeric(.x) && length(.x) > 0L
+  )
+
+  if (length(parameters) == 0L) {
+    return(
+      tibble(
+        model = model_name,
+        family = components$family,
+        parameter = NA_character_,
+        minimum = NA_real_,
+        median = NA_real_,
+        maximum = NA_real_,
+        n_unique = 0L,
+        parameter_region = "No distributional parameter"
+      )
+    )
+  }
+
+  purrr::imap_dfr(
+    parameters,
+    function(values, parameter_name) {
+      values <- as.numeric(values)
+
+      parameter_region <- case_when(
+        components$family == "COM" &&
+          parameter_name == "nu" && max(values, na.rm = TRUE) < 1 ~
+          "Overdispersed COM-Poisson",
+        components$family == "COM" &&
+          parameter_name == "nu" && min(values, na.rm = TRUE) > 1 ~
+          "Underdispersed COM-Poisson",
+        components$family == "COM" &&
+          parameter_name == "nu" ~
+          "COM-Poisson at or across the Poisson boundary",
+        components$family == "GP2" &&
+          parameter_name == "alpha" && min(values, na.rm = TRUE) >= 0 ~
+          "Overdispersed/equidispersed GP2",
+        components$family == "GP2" &&
+          parameter_name == "alpha" ~
+          "GP2 includes underdispersion",
+        components$family == "NBP" && parameter_name == "p" ~
+          "NB-P variance-power parameter",
+        TRUE ~ NA_character_
+      )
+
+      tibble(
+        model = model_name,
+        family = components$family,
+        parameter = parameter_name,
+        minimum = min(values, na.rm = TRUE),
+        median = median(values, na.rm = TRUE),
+        maximum = max(values, na.rm = TRUE),
+        n_unique = n_distinct(signif(values, 12)),
+        parameter_region = parameter_region
+      )
+    }
+  )
+}
+
+distribution_parameter_summary <- purrr::imap_dfr(
+  models,
+  extract_distribution_parameter_summary
+)
+
+knitr::kable(
+  distribution_parameter_summary,
+  digits = 6,
+  caption = "Fitted distributional parameters and parameter regions."
+)
+
+readr::write_csv(
+  distribution_parameter_summary,
+  file.path(TABLE_DIR, "training_distribution_parameter_summary.csv")
+)
+```
+
+```{r}
+training_pmf_audit <- fit_attempt_log |>
+  select(
+    model,
+    family,
+    method,
+    basic_usable,
+    pmf_pass,
+    usable,
+    log_likelihood,
+    checked_support_maximum,
+    maximum_partial_mass,
+    maximum_probability,
+    partial_mass_violations,
+    event_bound_violations,
+    nonfinite_count,
+    out_of_range_count,
+    pmf_audit_error
+  ) |>
+  arrange(model)
+
+knitr::kable(
+  training_pmf_audit,
+  digits = 10,
+  caption = paste0(
+    "PMF-coherence audit for the training-sample ",
+    "candidate-model fits."
+  )
+)
+
+readr::write_csv(
+  training_pmf_audit,
+  file.path(
+    TABLE_DIR,
+    "training_pmf_audit.csv"
+  )
+)
+```
+
+
+
+# CURE diagnostics
+
+```{r cure-plots, eval=RUN_CURE_PLOTS, results='asis', cache=FALSE}
+for (model_name in names(models)) {
+  cat("\n\n### CURE plot: ", model_name, "\n\n", sep = "")
+  plot_object <- flexCountReg::cureplot(
+    models[[model_name]],
+    data = training_data,
+    indvar = "lnaadt",
+    n_resamples = 0
+  )
+  print(plot_object)
+}
+```
+
+# Held-out marginal predictive performance
+
+The validation outcomes are not used to fit the population models. The EB calculations later in the file do use the observed validation count to update the latent entity-year target, as required by the posterior definition. Marginal predictive performance and EB shrinkage are therefore reported as different analyses.
+
+```{r validation-metrics, cache=TRUE}
+validation_results <- purrr::imap_dfr(
+  models,
+  ~ validation_metrics(.x, .y, validation_data)
+) |>
+  arrange(negative_log_score)
+
+knitr::kable(
+  validation_results,
+  digits = 5,
+  caption = "Held-out marginal predictive performance."
+)
+
+readr::write_csv(
+  validation_results,
+  file.path(TABLE_DIR, "validation_metrics.csv")
+)
+```
+
+## Observation-level predictions and calibration
+
+```{r validation-predictions, cache=TRUE}
+validation_prediction_data <- purrr::imap_dfr(
+  models,
+  ~ prediction_level_data(.x, .y, validation_data)
+)
+
+validation_calibration <- calibration_table(validation_prediction_data)
+
+knitr::kable(
+  validation_calibration,
+  digits = 5,
+  caption = "Validation-sample calibration by predicted-risk group."
+)
+
+readr::write_csv(
+  validation_prediction_data,
+  file.path(DATA_DIR, "validation_prediction_data.csv")
+)
+readr::write_csv(
+  validation_calibration,
+  file.path(TABLE_DIR, "validation_calibration.csv")
+)
+```
+
+```{r}
+if (RUN_PAIRED_VALIDATION_BOOTSTRAP) {
+  paired_validation <- paired_id_bootstrap(
+    prediction_data = validation_prediction_data,
+    reference_model = "NB2",
+    n_bootstraps = N_PAIRED_BOOTSTRAPS,
+    seed = PAIRED_VALIDATION_BOOTSTRAP_SEED
+  )
+
+  validation_metric_intervals <- paired_validation$model_intervals
+  validation_differences_vs_nb2 <- paired_validation$difference_intervals
+
+  knitr::kable(
+    validation_metric_intervals,
+    digits = 6,
+    caption = paste0(
+      "Location-block bootstrap intervals for held-out validation metrics."
+    )
+  )
+
+  knitr::kable(
+    validation_differences_vs_nb2 |>
+      filter(metric %in% c(
+        "negative_log_score", "MAE", "RMSE",
+        "zero_brier", "tail_brier"
+      )),
+    digits = 6,
+    caption = paste0(
+      "Paired location-block bootstrap differences relative to NB2. "
+    )
+  )
+
+  readr::write_csv(
+    validation_metric_intervals,
+    file.path(TABLE_DIR, "validation_metric_bootstrap_intervals.csv")
+  )
+  readr::write_csv(
+    validation_differences_vs_nb2,
+    file.path(TABLE_DIR, "validation_paired_differences_vs_nb2.csv")
+  )
+  saveRDS(
+    paired_validation$bootstrap_estimates,
+    file.path(DATA_DIR, "validation_paired_bootstrap_draws.rds")
+  )
+}
+
+print(
+  knitr::kable(
+    validation_metric_intervals,
+    digits = 8,
+    caption = "Validation metric intervals."
+  )
+)
+
+print(
+  knitr::kable(
+    validation_differences_vs_nb2,
+    digits = 8,
+    caption = "Validation differences vs. NB-2."
+  )
+)
+```
+
+For the lower-is-better metrics, a negative difference favors the listed model relative to NB2. A confidence interval containing zero does not establish that the methods are equivalent; it indicates that this validation sample does not resolve the difference precisely.
+
+```{r}
+main_calibration_data <- validation_calibration |>
+  filter(model %in% MAIN_CALIBRATION_MODELS) |>
+  mutate(model = factor(model, levels = MAIN_CALIBRATION_MODELS))
+
+mean_calibration_main_plot <- ggplot(
+  main_calibration_data,
+  aes(
+    x = predicted_mean,
+    y = observed_mean,
+    group = model,
+    color = model
+  )
+) +
+  geom_abline(intercept = 0, slope = 1, linetype = 2) +
+  geom_line() +
+  geom_point() +
+  labs(
+    x = "Mean predicted crash frequency",
+    y = "Mean observed crash frequency",
+    color = "Model"
+  ) +
+  theme_minimal()
+
+print(mean_calibration_main_plot)
+ggsave(
+  file.path(FIGURE_DIR, "validation_mean_calibration_main.pdf"),
+  plot = mean_calibration_main_plot,
+  width = 8,
+  height = 5.5
+)
+
+mean_calibration_all_plot <- ggplot(
+  validation_calibration,
+  aes(
+    x = predicted_mean,
+    y = observed_mean,
+    group = model,
+    color = model
+  )
+) +
+  geom_abline(intercept = 0, slope = 1, linetype = 2) +
+  geom_line() +
+  geom_point() +
+  labs(
+    x = "Mean predicted crash frequency",
+    y = "Mean observed crash frequency",
+    color = "Model"
+  ) +
+  theme_minimal()
+
+ggsave(
+  file.path(FIGURE_DIR, "validation_mean_calibration_all_models_appendix.pdf"),
+  plot = mean_calibration_all_plot,
+  width = 9,
+  height = 6
+)
+
+zero_calibration_main_plot <- ggplot(
+  main_calibration_data,
+  aes(
+    x = predicted_zero_rate,
+    y = observed_zero_rate,
+    group = model,
+    color = model
+  )
+) +
+  geom_abline(intercept = 0, slope = 1, linetype = 2) +
+  geom_line() +
+  geom_point() +
+  labs(
+    x = "Mean predicted probability of zero crashes",
+    y = "Observed zero proportion",
+    color = "Model"
+  ) +
+  theme_minimal()
+
+print(zero_calibration_main_plot)
+ggsave(
+  file.path(FIGURE_DIR, "validation_zero_calibration_main.pdf"),
+  plot = zero_calibration_main_plot,
+  width = 8,
+  height = 5.5
+)
+
+zero_calibration_all_plot <- ggplot(
+  validation_calibration,
+  aes(
+    x = predicted_zero_rate,
+    y = observed_zero_rate,
+    group = model,
+    color = model
+  )
+) +
+  geom_abline(intercept = 0, slope = 1, linetype = 2) +
+  geom_line() +
+  geom_point() +
+  labs(
+    x = "Mean predicted probability of zero crashes",
+    y = "Observed zero proportion",
+    color = "Model"
+  ) +
+  theme_minimal()
+
+ggsave(
+  file.path(FIGURE_DIR, "validation_zero_calibration_all_models_appendix.pdf"),
+  plot = zero_calibration_all_plot,
+  width = 9,
+  height = 6
+)
+```
+
+## Observed and expected count frequencies
+
+```{r rootogram-comparison, cache=TRUE, fig.cap="Observed and model-expected count frequencies in the validation sample."}
+rootogram_results <- purrr::imap_dfr(
+  models,
+  ~ rootogram_data(.x, .y, validation_data)
+)
+
+rootogram_results |>
+  pivot_longer(c(observed, expected), names_to = "series", values_to = "frequency") |>
+  ggplot(aes(x = count, y = frequency, color = series, group = series)) +
+  geom_line() +
+  geom_point() +
+  facet_wrap(~ model, scales = "free_y") +
+  scale_x_continuous(breaks = 0:max(validation_data$Total_crashes)) +
+  labs(x = "Annual crash count", y = "Frequency", color = NULL) +
+  theme_minimal()
+
+ggsave(
+  file.path(FIGURE_DIR, "validation_observed_expected_counts.pdf"),
+  width = 11,
+  height = 8
+)
+
+readr::write_csv(
+  rootogram_results,
+  file.path(TABLE_DIR, "validation_observed_expected_counts.csv")
+)
+```
+
+```{r}
+rootogram_results <- purrr::imap_dfr(
+  models,
+  ~ rootogram_data(.x, .y, validation_data)
+) |>
+  mutate(
+    square_root_difference = sqrt(observed) - sqrt(expected)
+  )
+
+rootogram_main_plot <- rootogram_results |>
+  filter(model %in% MAIN_CALIBRATION_MODELS) |>
+  mutate(model = factor(model, levels = MAIN_CALIBRATION_MODELS)) |>
+  ggplot(aes(x = count, y = square_root_difference)) +
+  geom_hline(yintercept = 0, linetype = 2) +
+  geom_col() +
+  facet_wrap(~ model, ncol = 2) +
+  scale_x_continuous(
+    breaks = 0:max(validation_data$Total_crashes)
+  ) +
+  labs(
+    x = "Annual crash count",
+    y = "Square-root frequency difference\n(observed minus expected)"
+  ) +
+  theme_minimal()
+
+print(rootogram_main_plot)
+ggsave(
+  file.path(FIGURE_DIR, "validation_hanging_rootogram_main.pdf"),
+  plot = rootogram_main_plot,
+  width = 9,
+  height = 7
+)
+
+rootogram_all_plot <- rootogram_results |>
+  ggplot(aes(x = count, y = square_root_difference)) +
+  geom_hline(yintercept = 0, linetype = 2) +
+  geom_col() +
+  facet_wrap(~ model, ncol = 3) +
+  scale_x_continuous(
+    breaks = 0:max(validation_data$Total_crashes)
+  ) +
+  labs(
+    x = "Annual crash count",
+    y = "Square-root frequency difference\n(observed minus expected)"
+  ) +
+  theme_minimal()
+
+ggsave(
+  file.path(FIGURE_DIR, "validation_hanging_rootogram_all_models_appendix.pdf"),
+  plot = rootogram_all_plot,
+  width = 11,
+  height = 8
+)
+
+readr::write_csv(
+  rootogram_results,
+  file.path(TABLE_DIR, "validation_rootogram_data.csv")
+)
+```
+
+## Randomized quantile residuals
+
+```{r randomized-residuals, eval=RUN_RANDOMIZED_RESIDUALS, cache=TRUE}
+set.seed(RESIDUAL_SEED)
+common_uniforms <- runif(nrow(validation_data))
+
+dunn_smyth_residuals <- purrr::imap_dfr(
+  models,
+  function(model, model_name) {
+    bounds <- predictive_cdf_bounds(
+      model,
+      validation_data,
+      validation_data$Total_crashes
+    )
+
+    randomized_probability <- bounds$lower +
+      common_uniforms * (bounds$upper - bounds$lower)
+    randomized_probability <- pmin(
+      pmax(randomized_probability, 1e-12),
+      1 - 1e-12
+    )
+
+    tibble(
+      ID = validation_data$ID,
+      Year = validation_data$Year,
+      model = model_name,
+      residual = qnorm(randomized_probability)
+    )
+  }
+)
+
+readr::write_csv(
+  dunn_smyth_residuals,
+  file.path(DATA_DIR, "validation_randomized_quantile_residuals.csv")
+)
+```
+
+```{r residual-qq-plots, eval=RUN_RANDOMIZED_RESIDUALS, fig.cap="Randomized quantile-residual Q-Q plots for the validation sample."}
+ggplot(dunn_smyth_residuals, aes(sample = residual)) +
+  stat_qq() +
+  stat_qq_line() +
+  facet_wrap(~ model) +
+  labs(x = "Theoretical normal quantile", 
+       y = "Randomized quantile residual", color = NULL) +
+  theme_minimal()
+
+ggsave(
+  file.path(FIGURE_DIR, "validation_residual_qq.pdf"),
+  width = 11,
+  height = 8
+)
+```
+
+```{r residual-qq-main-plot, eval=RUN_RANDOMIZED_RESIDUALS}
+residual_qq_main_plot <- dunn_smyth_residuals |>
+  filter(model %in% MAIN_CALIBRATION_MODELS) |>
+  mutate(model = factor(model, levels = MAIN_CALIBRATION_MODELS)) |>
+  ggplot(aes(sample = residual)) +
+  stat_qq() +
+  stat_qq_line() +
+  facet_wrap(~ model, ncol = 2) +
+  labs(
+    x = "Theoretical normal quantile",
+    y = "Randomized quantile residual"
+  ) +
+  theme_minimal()
+
+print(residual_qq_main_plot)
+ggsave(
+  file.path(FIGURE_DIR, "validation_residual_qq_main.pdf"),
+  plot = residual_qq_main_plot,
+  width = 9,
+  height = 7
+)
+
+residual_qq_all_plot <- ggplot(
+  dunn_smyth_residuals,
+  aes(sample = residual)
+) +
+  stat_qq() +
+  stat_qq_line() +
+  facet_wrap(~ model, ncol = 3) +
+  labs(
+    x = "Theoretical normal quantile",
+    y = "Randomized quantile residual"
+  ) +
+  theme_minimal()
+
+ggsave(
+  file.path(FIGURE_DIR, "validation_residual_qq_all_models_appendix.pdf"),
+  plot = residual_qq_all_plot,
+  width = 11,
+  height = 8
+)
+```
+
+# Manuscript model-comparison table (Reviewer 2, Section 5.1)
+
+```{r manuscript-model-comparison-table}
+model_comparison_table <- fit_statistics |>
+  select(model, family, parameters, log_likelihood, AIC, BIC) |>
+  left_join(
+    validation_results |>
+      select(
+        model,
+        predicted_total,
+        observed_total,
+        predicted_zero_rate,
+        observed_zero_rate,
+        RMSE,
+        negative_log_score
+      ),
+    by = "model"
+  )
+
+if (exists("validation_differences_vs_nb2")) {
+  model_comparison_table <- model_comparison_table |>
+    left_join(
+      validation_differences_vs_nb2 |>
+        filter(metric == "negative_log_score") |>
+        select(
+          model,
+          log_score_difference_vs_nb2 = difference,
+          log_score_difference_lower_95 = lower_95,
+          log_score_difference_upper_95 = upper_95
+        ),
+      by = "model"
+    )
+}
+
+model_comparison_table <- model_comparison_table |>
+  arrange(negative_log_score)
+
+knitr::kable(
+  model_comparison_table,
+  digits = 4,
+  caption = paste0(
+    "Training-sample fit and held-out validation performance by count model ",
+    "(manuscript Table for Section 5.1)."
+  )
+)
+
+readr::write_csv(
+  model_comparison_table,
+  file.path(TABLE_DIR, "manuscript_model_comparison.csv")
+)
+```
+
+# Hierarchy-specific EB and BLP comparison
+
+The population-model parameters are estimated using the training sample, with the annual segment-year as the unit of estimation, as in conventional SPF development. Multiple years are then combined following the HSM (AASHTO, 2010): annual SPF predictions and observed crashes are summed over each validation location's observation window, and EB is applied once to the window totals with the fitted annual dispersion parameters. These **window (HSM) results are the primary EB results** (`eb_results`). Separate annual posteriors (`annual_eb_results`) are retained as a supplementary single-year comparison.
+
+```{r compute-eb-results, cache=TRUE}
+annual_eb_results <- purrr::imap_dfr(
+  models,
+  function(model, model_name) {
+    result <- compute_model_eb(model, model_name, validation_data)
+    if (is.null(result)) return(tibble())
+    result
+  }
+)
+
+window_eb_results <- purrr::imap_dfr(
+  models,
+  function(model, model_name) {
+    result <- compute_window_eb(model, model_name, validation_data)
+    if (is.null(result)) return(tibble())
+    result
+  }
+)
+
+if (nrow(annual_eb_results) == 0L || nrow(window_eb_results) == 0L) {
+  stop("No hierarchy-specific EB results were produced.")
+}
+
+# Primary EB results: HSM multi-year windows, one row per location and target.
+eb_results <- window_eb_results
+
+required_location_years <- nlevels(droplevels(washington_roads$Year))
+
+window_coverage <- eb_results |>
+  distinct(ID, years) |>
+  count(years, name = "locations")
+
+knitr::kable(
+  window_coverage,
+  caption = "Validation locations by number of years in the HSM observation window."
+)
+
+readr::write_csv(
+  eb_results,
+  file.path(DATA_DIR, "validation_eb_results_hsm_window.csv")
+)
+readr::write_csv(
+  annual_eb_results,
+  file.path(DATA_DIR, "validation_eb_results_annual.csv")
+)
+```
+
+## HSM formula check
+
+For NB2 the window posterior mean must equal the HSM expression $w\sum_t N_{spf,t} + (1-w)\sum_t N_{obs,t}$ with $w = 1/(1+k\sum_t N_{spf,t})$, computed directly from the annual predictions.
+
+```{r hsm-formula-check}
+if ("NB2" %in% names(models)) {
+  nb2_annual_components <- extract_countreg_components(models$NB2, validation_data)
+  hsm_k <- unique(round(canonical_family_parameters(nb2_annual_components)$alpha, 12))
+
+  hsm_direct <- validation_data |>
+    mutate(n_spf = nb2_annual_components$marginal_mean) |>
+    group_by(ID) |>
+    summarise(
+      sum_spf = sum(n_spf),
+      sum_obs = sum(Total_crashes),
+      .groups = "drop"
+    ) |>
+    mutate(
+      w = 1 / (1 + hsm_k * sum_spf),
+      hsm_expected = w * sum_spf + (1 - w) * sum_obs
+    )
+
+  hsm_check <- eb_results |>
+    filter(model == "NB2") |>
+    select(ID, eb_mean, blp, blp_weight_mu) |>
+    inner_join(hsm_direct, by = "ID") |>
+    summarise(
+      locations = n(),
+      overdispersion_k = hsm_k,
+      max_abs_posterior_minus_hsm = max(abs(eb_mean - hsm_expected)),
+      max_abs_blp_minus_hsm = max(abs(blp - hsm_expected)),
+      max_abs_weight_difference = max(abs(blp_weight_mu - w))
+    )
+
+  knitr::kable(
+    hsm_check,
+    digits = 12,
+    caption = "NB2 window posterior versus the HSM multi-year EB formula."
+  )
+
+  if (hsm_check$max_abs_posterior_minus_hsm > 1e-6) {
+    stop("NB2 window posterior does not reproduce the HSM formula.")
+  }
+
+  readr::write_csv(hsm_check, file.path(TABLE_DIR, "hsm_formula_check.csv"))
+}
+```
+
+## Numerical cross-checks for NB2 and PIG2
+
+```{r posterior-cross-checks}
+posterior_checks <- list()
+
+if ("NB2" %in% names(models)) {
+  nb2_window_data <- build_window_data(models$NB2, validation_data)
+  nb2_ratio <- pmf_ratio_posterior(
+    models$NB2,
+    nb2_window_data,
+    nb2_window_data$Total_crashes
+  )
+  nb2_components <- extract_countreg_components(models$NB2, nb2_window_data)
+  nb2_alpha <- canonical_family_parameters(nb2_components)$alpha
+  nb2_mu <- nb2_components$marginal_mean
+  nb2_y <- nb2_window_data$Total_crashes
+
+  nb2_closed_mean <- nb2_mu * (1 + nb2_alpha * nb2_y) /
+    (1 + nb2_alpha * nb2_mu)
+  nb2_closed_variance <- nb2_alpha * nb2_mu^2 * (1 + nb2_alpha * nb2_y) /
+    (1 + nb2_alpha * nb2_mu)^2
+
+  posterior_checks$NB2 <- tibble(
+    model = "NB2",
+    max_abs_mean_difference = max(abs(nb2_ratio$eb_mean - nb2_closed_mean)),
+    max_abs_variance_difference = max(
+      abs(nb2_ratio$eb_variance - nb2_closed_variance)
+    )
+  )
+}
+
+if ("PIG2" %in% names(models)) {
+  pig2_window_data <- build_window_data(models$PIG2, validation_data)
+  pig2_ratio <- pmf_ratio_posterior(
+    models$PIG2,
+    pig2_window_data,
+    pig2_window_data$Total_crashes
+  )
+  pig2_closed <- pig2_closed_form_posterior(
+    models$PIG2,
+    pig2_window_data,
+    pig2_window_data$Total_crashes
+  )
+
+  posterior_checks$PIG2 <- tibble(
+    model = "PIG2",
+    max_abs_mean_difference = max(abs(pig2_ratio$eb_mean - pig2_closed$closed_mean)),
+    max_abs_variance_difference = max(
+      abs(pig2_ratio$eb_variance - pig2_closed$closed_variance)
+    )
+  )
+}
+
+posterior_check_table <- bind_rows(posterior_checks)
+knitr::kable(
+  posterior_check_table,
+  digits = 12,
+  caption = "Independent posterior-moment cross-checks (HSM window totals)."
+)
+
+readr::write_csv(
+  posterior_check_table,
+  file.path(TABLE_DIR, "posterior_cross_checks.csv")
+)
+```
+
+## Exact posterior versus BLP
+
+```{r exact-versus-blp-summary}
+exact_blp_summary <- eb_results |>
+  filter(is.finite(blp)) |>
+  group_by(model, target) |>
+  summarise(
+    n = n(),
+    mean_exact = mean(eb_mean),
+    mean_blp = mean(blp),
+    mean_difference = mean(eb_mean - blp),
+    mean_absolute_difference = mean(abs(eb_mean - blp)),
+    root_mean_squared_difference = sqrt(mean((eb_mean - blp)^2)),
+    maximum_absolute_difference = max(abs(eb_mean - blp)),
+    spearman = cor(eb_mean, blp, method = "spearman"),
+    .groups = "drop"
+  ) |>
+  arrange(desc(mean_absolute_difference))
+
+knitr::kable(
+  exact_blp_summary,
+  digits = 6,
+  caption = "Differences between exact posterior means and best linear predictors."
+)
+
+readr::write_csv(
+  exact_blp_summary,
+  file.path(TABLE_DIR, "exact_vs_blp_summary.csv")
+)
+```
+
+
+```{r}
+main_latent_rate_targets <- tribble(
+  ~model, ~target, ~panel,
+  "NB2", "NB2 latent Poisson rate", "NB2: gamma mixing",
+  "PIG2", "PIG2 latent Poisson rate", "PIG2: inverse-Gaussian mixing",
+  "Sichel", "Sichel latent Poisson rate", "Sichel: GIG mixing",
+  "GP2", "GP2 latent Poisson rate", "GP2: positive Poisson mixture"
+)
+
+main_exact_blp_data <- eb_results |>
+  inner_join(main_latent_rate_targets, by = c("model", "target")) |>
+  filter(is.finite(blp), is.finite(eb_mean))
+
+main_exact_blp_limit <- max(
+  c(main_exact_blp_data$blp, main_exact_blp_data$eb_mean),
+  na.rm = TRUE
+) * 1.03
+
+main_exact_blp_plot <- ggplot(
+  main_exact_blp_data,
+  aes(x = blp, y = eb_mean)
+) +
+  geom_abline(intercept = 0, slope = 1, linetype = 2) +
+  geom_point(alpha = 0.55) +
+  facet_wrap(~ panel, ncol = 2) +
+  coord_equal(
+    xlim = c(0, main_exact_blp_limit),
+    ylim = c(0, main_exact_blp_limit)
+  ) +
+  labs(
+    x = "Best linear predictor",
+    y = "Exact posterior expected crashes over the window"
+  ) +
+  theme_minimal()
+
+print(main_exact_blp_plot)
+ggsave(
+  file.path(FIGURE_DIR, "exact_vs_blp_main.pdf"),
+  plot = main_exact_blp_plot,
+  width = 9,
+  height = 8
+)
+
+borel_exact_blp_data <- eb_results |>
+  filter(
+    model == "GP2",
+    target == "GP2 Borel-cluster expected frequency",
+    is.finite(blp),
+    is.finite(eb_mean)
+  )
+
+borel_limit <- max(
+  c(borel_exact_blp_data$blp, borel_exact_blp_data$eb_mean),
+  na.rm = TRUE
+) * 1.03
+
+borel_exact_blp_plot <- ggplot(
+  borel_exact_blp_data,
+  aes(x = blp, y = eb_mean)
+) +
+  geom_abline(intercept = 0, slope = 1, linetype = 2) +
+  geom_point(alpha = 0.65) +
+  coord_equal(
+    xlim = c(0, borel_limit),
+    ylim = c(0, borel_limit)
+  ) +
+  labs(
+    x = "Best linear predictor for the Borel-cluster target",
+    y = "Exact posterior Borel-cluster expected frequency"
+  ) +
+  theme_minimal()
+
+print(borel_exact_blp_plot)
+ggsave(
+  file.path(FIGURE_DIR, "gp2_borel_exact_vs_blp.pdf"),
+  plot = borel_exact_blp_plot,
+  width = 6.5,
+  height = 6
+)
+
+appendix_exact_blp_plot <- eb_results |>
+  filter(is.finite(blp), is.finite(eb_mean)) |>
+  ggplot(aes(x = blp, y = eb_mean)) +
+  geom_abline(intercept = 0, slope = 1, linetype = 2) +
+  geom_point(alpha = 0.5) +
+  facet_wrap(~ model + target, scales = "free") +
+  labs(
+    x = "Best linear predictor",
+    y = "Exact posterior expected crashes over the window"
+  ) +
+  theme_minimal()
+
+ggsave(
+  file.path(FIGURE_DIR, "exact_vs_blp_all_models_appendix.pdf"),
+  plot = appendix_exact_blp_plot,
+  width = 12,
+  height = 9
+)
+```
+
+## Exact minus BLP
+```{r}
+exact_minus_blp_data <- main_exact_blp_data |>
+  mutate(exact_minus_blp = eb_mean - blp)
+
+exact_minus_blp_limit <- max(
+  abs(exact_minus_blp_data$exact_minus_blp),
+  na.rm = TRUE
+)
+exact_minus_blp_limit <- max(exact_minus_blp_limit, 1e-6)
+
+exact_minus_blp_plot <- ggplot(
+  exact_minus_blp_data,
+  aes(
+    x = mu,
+    y = exact_minus_blp,
+    color = factor(y)
+  )
+) +
+  geom_hline(yintercept = 0, linetype = 2) +
+  geom_point(alpha = 0.65) +
+  facet_wrap(~ panel, ncol = 2) +
+  scale_y_continuous(
+    limits = c(-exact_minus_blp_limit, exact_minus_blp_limit)
+  ) +
+  labs(
+    x = "SPF-predicted crashes over the observation window",
+    y = "Exact posterior minus best linear predictor",
+    color = "Observed crashes\nin window"
+  ) +
+  theme_minimal()
+
+print(exact_minus_blp_plot)
+ggsave(
+  file.path(FIGURE_DIR, "exact_minus_blp_by_mu.pdf"),
+  plot = exact_minus_blp_plot,
+  width = 9,
+  height = 8
+)
+```
+## Shrinkage as a function of the observed count and predicted mean
+
+```{r}
+latent_rate_shrinkage_data <- main_exact_blp_data |>
+  mutate(posterior_adjustment = eb_mean - mu)
+
+latent_rate_adjustment_limit <- max(
+  abs(latent_rate_shrinkage_data$posterior_adjustment),
+  na.rm = TRUE
+)
+latent_rate_adjustment_limit <- max(latent_rate_adjustment_limit, 1e-6)
+
+latent_rate_shrinkage_plot <- ggplot(
+  latent_rate_shrinkage_data,
+  aes(
+    x = mu,
+    y = posterior_adjustment,
+    color = factor(y)
+  )
+) +
+  geom_hline(yintercept = 0, linetype = 2) +
+  geom_point(alpha = 0.65) +
+  facet_wrap(~ panel, ncol = 2) +
+  scale_y_continuous(
+    limits = c(
+      -latent_rate_adjustment_limit,
+      latent_rate_adjustment_limit
+    )
+  ) +
+  labs(
+    x = "SPF-predicted crashes over the observation window",
+    y = "Posterior adjustment relative to the population prediction",
+    color = "Observed crashes\nin window"
+  ) +
+  theme_minimal()
+
+print(latent_rate_shrinkage_plot)
+ggsave(
+  file.path(FIGURE_DIR, "posterior_shrinkage_latent_rates_main.pdf"),
+  plot = latent_rate_shrinkage_plot,
+  width = 9,
+  height = 8
+)
+
+borel_shrinkage_plot <- borel_exact_blp_data |>
+  mutate(posterior_adjustment = eb_mean - mu) |>
+  ggplot(
+    aes(
+      x = mu,
+      y = posterior_adjustment,
+      color = factor(y)
+    )
+  ) +
+  geom_hline(yintercept = 0, linetype = 2) +
+  geom_point(alpha = 0.7) +
+  labs(
+    x = "SPF-predicted crashes over the observation window",
+    y = "Borel-cluster posterior adjustment",
+    color = "Observed crashes\nin window"
+  ) +
+  theme_minimal()
+
+print(borel_shrinkage_plot)
+ggsave(
+  file.path(FIGURE_DIR, "gp2_borel_posterior_shrinkage.pdf"),
+  plot = borel_shrinkage_plot,
+  width = 7,
+  height = 5.5
+)
+
+appendix_shrinkage_plot <- eb_results |>
+  mutate(posterior_adjustment = eb_mean - mu) |>
+  ggplot(aes(x = mu, y = posterior_adjustment, color = factor(y))) +
+  geom_hline(yintercept = 0, linetype = 2) +
+  geom_point(alpha = 0.6) +
+  facet_wrap(~ model + target, scales = "free") +
+  labs(
+    x = "SPF-predicted crashes over the observation window",
+    y = "Posterior adjustment relative to the population prediction",
+    color = "Observed crashes\nin window"
+  ) +
+  theme_minimal()
+
+ggsave(
+  file.path(FIGURE_DIR, "posterior_shrinkage_all_models_appendix.pdf"),
+  plot = appendix_shrinkage_plot,
+  width = 12,
+  height = 9
+)
+```
+
+
+# Location-level ranking comparisons
+
+Location-level screening uses the HSM window estimates directly: each validation location has one EB estimate of expected crashes over its observation window. The primary comparison uses locations with the complete three-year window; a sensitivity analysis retains all locations and ranks the window estimate per year of observation (the HSM's expected average crash frequency).
+
+```{r location-ranking-results}
+location_results <- eb_results |>
+  transmute(
+    model,
+    target,
+    ID,
+    years,
+    observed_total = y,
+    population_total = mu,
+    eb_total = eb_mean,
+    blp_total = blp,
+    observed_annual = observed_total / years,
+    population_annual = population_total / years,
+    eb_annual = eb_total / years,
+    blp_annual = blp_total / years
+  )
+
+ranking_comparisons <- pairwise_ranking_comparison(
+  location_results |> filter(years == required_location_years),
+  value = "eb_total"
+) |>
+  arrange(desc(spearman))
+
+knitr::kable(
+  ranking_comparisons,
+  digits = 4,
+  caption = "Pairwise location-level ranking agreement across EB targets (HSM windows, complete-window locations)."
+)
+
+readr::write_csv(location_results, file.path(DATA_DIR, "location_eb_rankings.csv"))
+readr::write_csv(
+  ranking_comparisons,
+  file.path(TABLE_DIR, "pairwise_ranking_comparisons.csv")
+)
+```
+
+## Supplementary: HSM window versus summed separate annual posteriors
+
+Summing separate annual posteriors (`annual_eb_results`) is the multi-year estimate implied by independent site effects across years; the HSM window estimate is the estimate implied by a single site effect shared over the window. This table compares the two for each target among complete-window locations.
+
+```{r hsm-vs-annual-sum}
+annual_summed <- annual_eb_results |>
+  group_by(model, target, ID) |>
+  summarise(
+    annual_years = n_distinct(Year),
+    annual_sum_eb = sum(eb_mean),
+    .groups = "drop"
+  )
+
+hsm_vs_annual <- location_results |>
+  filter(years == required_location_years) |>
+  select(model, target, ID, eb_total) |>
+  inner_join(annual_summed, by = c("model", "target", "ID")) |>
+  group_by(model, target) |>
+  summarise(
+    locations = n(),
+    mean_hsm_window = mean(eb_total),
+    mean_summed_annual = mean(annual_sum_eb),
+    mean_absolute_difference = mean(abs(eb_total - annual_sum_eb)),
+    maximum_absolute_difference = max(abs(eb_total - annual_sum_eb)),
+    spearman = suppressWarnings(cor(eb_total, annual_sum_eb, method = "spearman")),
+    overlap_10pct = screening_overlap(eb_total, annual_sum_eb, 0.10),
+    overlap_top10 = screening_overlap_n(eb_total, annual_sum_eb, 10L),
+    .groups = "drop"
+  )
+
+knitr::kable(
+  hsm_vs_annual,
+  digits = 4,
+  caption = "HSM window EB versus summed separate annual EB, complete-window validation locations."
+)
+
+readr::write_csv(hsm_vs_annual, file.path(TABLE_DIR, "hsm_window_vs_summed_annual.csv"))
+```
+
+## Empirical moment-matched NB2/PIG2 analysis after the posterior cross-checks
+```{r}
+scaled_bessel_ratio <- function(numerator_order,
+                                denominator_order,
+                                argument) {
+  mapply(
+    function(numerator_order, denominator_order, argument) {
+      numerator <- besselK(
+        argument,
+        abs(numerator_order),
+        expon.scaled = TRUE
+      )
+      denominator <- besselK(
+        argument,
+        abs(denominator_order),
+        expon.scaled = TRUE
+      )
+
+      if (!is.finite(numerator) || !is.finite(denominator) ||
+          denominator <= 0) {
+        return(NA_real_)
+      }
+
+      numerator / denominator
+    },
+    numerator_order,
+    denominator_order,
+    argument,
+    SIMPLIFY = TRUE,
+    USE.NAMES = FALSE
+  )
+}
+
+nb2_posterior_from_parameters <- function(mu, eta, y) {
+  weight_mu <- 1 / (1 + eta * mu)
+  posterior_mean <- weight_mu * mu + (1 - weight_mu) * y
+  posterior_variance <-
+    eta * mu^2 * (1 + eta * y) / (1 + eta * mu)^2
+
+  tibble(
+    posterior_mean = posterior_mean,
+    posterior_variance = posterior_variance,
+    weight_mu = weight_mu
+  )
+}
+
+pig2_posterior_from_parameters <- function(mu, eta, y) {
+  if (any(!is.finite(mu) | mu <= 0)) {
+    stop("All `mu` values must be positive and finite.")
+  }
+  if (any(!is.finite(eta) | eta <= 0)) {
+    stop("All `eta` values must be positive and finite.")
+  }
+
+  argument <- sqrt(1 + 2 * eta * mu) / eta
+
+  ratio_1 <- scaled_bessel_ratio(
+    y + 0.5,
+    y - 0.5,
+    argument
+  )
+  ratio_2 <- scaled_bessel_ratio(
+    y + 1.5,
+    y - 0.5,
+    argument
+  )
+
+  posterior_mean <-
+    mu / sqrt(1 + 2 * eta * mu) * ratio_1
+  posterior_second <-
+    mu^2 / (1 + 2 * eta * mu) * ratio_2
+
+  tibble(
+    posterior_mean = posterior_mean,
+    posterior_variance = pmax(
+      0,
+      posterior_second - posterior_mean^2
+    )
+  )
+}
+
+pig2_ratio_from_parameters <- function(mu, eta, y) {
+  log_fy <- flexCountReg::dpinvgaus(
+    y,
+    mu = mu,
+    eta = eta,
+    form = "Type 2",
+    log = TRUE
+  )
+  
+  log_fy1 <- flexCountReg::dpinvgaus(
+    y + 1L,
+    mu = mu,
+    eta = eta,
+    form = "Type 2",
+    log = TRUE
+  )
+  log_fy2 <- flexCountReg::dpinvgaus(
+    y + 2L,
+    mu = mu,
+    eta = eta,
+    form = "Type 2",
+    log = TRUE
+  )
+
+  posterior_mean <- (y + 1) * exp(log_fy1 - log_fy)
+  posterior_second <-
+    (y + 1) * (y + 2) * exp(log_fy2 - log_fy)
+
+  tibble(
+    posterior_mean = posterior_mean,
+    posterior_variance = pmax(
+      0,
+      posterior_second - posterior_mean^2
+    )
+  )
+}
+```
+
+```{r}
+if (all(c("NB2", "PIG2") %in% names(models))) {
+  # HSM windows: the common mean is the summed annual NB2 prediction over each
+  # location's observation window, and the common dispersion is the annual NB2
+  # overdispersion parameter (the HSM k).
+  matching_window_data <- build_window_data(models$NB2, validation_data)
+
+  nb2_components_for_matching <- extract_countreg_components(
+    models$NB2,
+    matching_window_data
+  )
+
+  common_mu <- nb2_components_for_matching$marginal_mean
+  common_eta <- canonical_family_parameters(
+    nb2_components_for_matching
+  )$alpha
+  common_y <- as.integer(matching_window_data$Total_crashes)
+
+  nb2_common <- nb2_posterior_from_parameters(
+    mu = common_mu,
+    eta = common_eta,
+    y = common_y
+  ) |>
+    rename(
+      nb2_exact = posterior_mean,
+      nb2_variance = posterior_variance,
+      common_blp_weight_mu = weight_mu
+    )
+
+  pig2_common <- pig2_posterior_from_parameters(
+    mu = common_mu,
+    eta = common_eta,
+    y = common_y
+  ) |>
+    rename(
+      pig2_exact = posterior_mean,
+      pig2_variance = posterior_variance
+    )
+
+  pig2_common_ratio <- pig2_ratio_from_parameters(
+    mu = common_mu,
+    eta = common_eta,
+    y = common_y
+  ) |>
+    rename(
+      pig2_ratio_exact = posterior_mean,
+      pig2_ratio_variance = posterior_variance
+    )
+
+  empirical_moment_match <- bind_cols(
+    tibble(
+      ID = matching_window_data$ID,
+      Year = matching_window_data$Year,
+      years = matching_window_data$years,
+      y = common_y,
+      mu = common_mu,
+      eta = common_eta
+    ),
+    nb2_common,
+    pig2_common,
+    pig2_common_ratio
+  ) |>
+    mutate(
+      common_blp = nb2_exact,
+      pig2_minus_nb2 = pig2_exact - nb2_exact,
+      pig2_minus_blp = pig2_exact - common_blp,
+      posterior_variance_difference =
+        pig2_variance - nb2_variance
+    )
+
+  empirical_moment_match_summary <- empirical_moment_match |>
+    summarise(
+      n = n(),
+      mean_difference = mean(pig2_minus_nb2),
+      mean_absolute_difference = mean(abs(pig2_minus_nb2)),
+      root_mean_squared_difference =
+        sqrt(mean(pig2_minus_nb2^2)),
+      maximum_absolute_difference = max(abs(pig2_minus_nb2)),
+      spearman = cor(nb2_exact, pig2_exact, method = "spearman"),
+      max_pig2_formula_ratio_mean_difference = max(
+        abs(pig2_exact - pig2_ratio_exact)
+      ),
+      max_pig2_formula_ratio_variance_difference = max(
+        abs(pig2_variance - pig2_ratio_variance)
+      )
+    )
+
+  required_years <- nlevels(droplevels(washington_roads$Year))
+
+  empirical_moment_match_location <- empirical_moment_match |>
+    transmute(
+      ID,
+      years,
+      nb2_total = nb2_exact,
+      pig2_total = pig2_exact,
+      common_blp_total = common_blp
+    ) |>
+    filter(years == required_years)
+
+  empirical_moment_match_ranking <- tibble(
+    n_locations = nrow(empirical_moment_match_location),
+    spearman = cor(
+      empirical_moment_match_location$nb2_total,
+      empirical_moment_match_location$pig2_total,
+      method = "spearman"
+    ),
+    overlap_5pct = screening_overlap(
+      empirical_moment_match_location$nb2_total,
+      empirical_moment_match_location$pig2_total,
+      0.05
+    ),
+    overlap_10pct = screening_overlap(
+      empirical_moment_match_location$nb2_total,
+      empirical_moment_match_location$pig2_total,
+      0.10
+    ),
+    overlap_top10 = screening_overlap_n(
+      empirical_moment_match_location$nb2_total,
+      empirical_moment_match_location$pig2_total,
+      10L
+    )
+  )
+
+  knitr::kable(
+    empirical_moment_match_summary,
+    digits = 8,
+    caption = paste0(
+      "Empirical moment-matched NB2 and PIG2 posterior comparison."
+    )
+  )
+
+  knitr::kable(
+    empirical_moment_match_ranking,
+    digits = 5,
+    caption = paste0(
+      "Common-window ranking agreement for the empirical moment-matched ",
+      "NB2 and PIG2 comparison."
+    )
+  )
+
+  readr::write_csv(
+    empirical_moment_match,
+    file.path(DATA_DIR, "empirical_moment_matched_nb2_pig2.csv")
+  )
+  readr::write_csv(
+    empirical_moment_match_summary,
+    file.path(TABLE_DIR, "empirical_moment_matched_nb2_pig2_summary.csv")
+  )
+  readr::write_csv(
+    empirical_moment_match_ranking,
+    file.path(TABLE_DIR, "empirical_moment_matched_ranking.csv")
+  )
+
+  moment_match_long <- empirical_moment_match |>
+    select(ID, Year, y, mu, common_blp, nb2_exact, pig2_exact) |>
+    pivot_longer(
+      cols = c(nb2_exact, pig2_exact),
+      names_to = "mixing_distribution",
+      values_to = "exact_posterior"
+    ) |>
+    mutate(
+      mixing_distribution = recode(
+        mixing_distribution,
+        nb2_exact = "Gamma mixing (NB2)",
+        pig2_exact = "Inverse-Gaussian mixing (PIG2)"
+      )
+    )
+
+  moment_match_limit <- max(
+    c(moment_match_long$common_blp, moment_match_long$exact_posterior),
+    na.rm = TRUE
+  ) * 1.03
+
+  moment_match_plot <- ggplot(
+    moment_match_long,
+    aes(x = common_blp, y = exact_posterior)
+  ) +
+    geom_abline(intercept = 0, slope = 1, linetype = 2) +
+    geom_point(alpha = 0.55) +
+    facet_wrap(~ mixing_distribution) +
+    coord_equal(
+      xlim = c(0, moment_match_limit),
+      ylim = c(0, moment_match_limit)
+    ) +
+    labs(
+      x = "Common best linear predictor",
+      y = "Exact posterior expected crashes over the window"
+    ) +
+    theme_minimal()
+
+  print(moment_match_plot)
+  ggsave(
+    file.path(FIGURE_DIR, "empirical_moment_matched_nb2_pig2.pdf"),
+    plot = moment_match_plot,
+    width = 9,
+    height = 4.8
+  )
+
+  # Figure 1 (manuscript). Reviewer 1, Comment 9: observed counts are grouped
+  # into ordered bins on a single-hue sequential ramp and labeled directly, and
+  # the most extreme location is identified in the plot.
+  observed_bin_breaks <- c(-Inf, 0, 2, 5, Inf)
+  observed_bin_labels <- c("0", "1-2", "3-5", "6+")
+  observed_bin_colors <- c(
+    "0" = "#86b6ef",
+    "1-2" = "#2a78d6",
+    "3-5" = "#184f95",
+    "6+" = "#0b0b0b"
+  )
+  observed_bin_shapes <- c("0" = 16, "1-2" = 17, "3-5" = 15, "6+" = 18)
+
+  figure1_data <- empirical_moment_match |>
+    mutate(
+      observed_bin = cut(
+        y,
+        breaks = observed_bin_breaks,
+        labels = observed_bin_labels
+      )
+    )
+
+  figure1_extreme <- figure1_data |>
+    slice_max(abs(pig2_minus_nb2), n = 1L, with_ties = FALSE) |>
+    mutate(
+      label = sprintf(
+        "Location %s: %d crashes observed vs. %.2f predicted\nover %d years; PIG2 - NB2 = %+.3f",
+        ID, y, mu, years, pig2_minus_nb2
+      )
+    )
+
+
+  moment_match_difference_plot <- ggplot(
+    figure1_data,
+    aes(
+      x = mu,
+      y = pig2_minus_nb2,
+      color = observed_bin,
+      shape = observed_bin
+    )
+  ) +
+    geom_hline(yintercept = 0, linetype = 2, color = "#52514e") +
+    geom_point(size = 2.2, alpha = 0.85) +
+    geom_point(
+      data = figure1_extreme,
+      shape = 21,
+      size = 4,
+      stroke = 0.9,
+      color = "#0b0b0b",
+      fill = NA
+    ) +
+    annotate(
+      "label",
+      x = figure1_extreme$mu,
+      y = figure1_extreme$pig2_minus_nb2,
+      label = figure1_extreme$label,
+      hjust = 1.04,
+      vjust = ifelse(figure1_extreme$pig2_minus_nb2 > 0, 1.1, -0.1),
+      size = 2.9,
+      label.size = 0.2,
+      color = "#0b0b0b",
+      fill = "white"
+    ) +
+    scale_color_manual(
+      values = observed_bin_colors,
+      drop = TRUE
+    ) +
+    scale_shape_manual(
+      values = observed_bin_shapes,
+      drop = TRUE
+    ) +
+    scale_x_continuous(
+      expand = expansion(mult = c(0.02, 0.05))
+    ) +
+    labs(
+      x = "Common SPF-predicted crashes over the observation window",
+      y = "PIG2 exact posterior minus NB2 exact posterior",
+      color = "Observed crashes\nin window",
+      shape = "Observed crashes\nin window"
+    ) +
+    theme_minimal() +
+    theme(legend.position = "right")
+
+  print(moment_match_difference_plot)
+  ggsave(
+    file.path(FIGURE_DIR, "empirical_moment_matched_difference.pdf"),
+    plot = moment_match_difference_plot,
+    width = 8,
+    height = 5.5
+  )
+}
+
+print(
+  knitr::kable(
+    empirical_moment_match_summary,
+    digits = 8,
+    caption = "Empirical moment-matched NB2 and PIG2 posterior comparison."
+  )
+)
+
+print(
+  knitr::kable(
+    empirical_moment_match_ranking,
+    digits = 8,
+    caption = "Empirical moment-matched matched ranking."
+  )
+)
+```
+### Annualized Statistics
+
+The HSM window estimates in `location_results` already carry each location's window length. Complete-window rankings use the window totals; the sensitivity analysis retains all validation locations and ranks expected crashes per year of observation.
+
+```{r}
+location_results_complete <- location_results |>
+  filter(years == required_location_years)
+
+ranking_comparisons_complete <- pairwise_ranking_comparison(
+  location_results_complete,
+  value = "eb_total"
+) |>
+  arrange(desc(spearman))
+
+ranking_comparisons_annualized <- pairwise_ranking_comparison(
+  location_results,
+  value = "eb_annual"
+) |>
+  arrange(desc(spearman))
+
+knitr::kable(
+  ranking_comparisons_complete,
+  digits = 4,
+  caption = paste0(
+    "Pairwise ranking agreement for validation locations with the complete ",
+    required_location_years,
+    "-year observation window."
+  )
+)
+
+knitr::kable(
+  ranking_comparisons_annualized,
+  digits = 4,
+  caption = paste0(
+    "Sensitivity analysis using annualized location-level EB estimates."
+  )
+)
+
+readr::write_csv(
+  location_results,
+  file.path(DATA_DIR, "location_eb_rankings_all_windows.csv")
+)
+readr::write_csv(
+  location_results_complete,
+  file.path(DATA_DIR, "location_eb_rankings_complete_window.csv")
+)
+readr::write_csv(
+  ranking_comparisons_complete,
+  file.path(TABLE_DIR, "pairwise_rankings_complete_window.csv")
+)
+readr::write_csv(
+  ranking_comparisons_annualized,
+  file.path(TABLE_DIR, "pairwise_rankings_annualized.csv")
+)
+```
+
+```{r}
+top_locations_complete <- location_results_complete |>
+  group_by(model, target) |>
+  slice_max(eb_total, n = 10, with_ties = FALSE) |>
+  arrange(model, target, desc(eb_total))
+
+knitr::kable(
+  top_locations_complete,
+  digits = 5,
+  caption = paste0(
+    "Ten highest-ranked complete-window validation locations under each ",
+    "EB target."
+  )
+)
+
+readr::write_csv(
+  top_locations_complete,
+  file.path(TABLE_DIR, "top_locations_complete_window.csv")
+)
+```
+
+# grouped cross-validation
+Audit Sichel first:
+```{r, eval=RUN_GROUPED_CV}
+sichel_test <- fit_count_model(
+  formula = primary_formula,
+  data = training_data,
+  family = "SI",
+  methods = c("BFGS", "BHHH", "NM"),
+  ndraws = DEFAULT_NDRAWS,
+  max_iterations = MAX_ITERATIONS
+)
+
+sichel_test$attempts |>
+  select(
+    method,
+    log_likelihood,
+    basic_usable,
+    pmf_pass,
+    usable,
+    maximum_partial_mass,
+    partial_mass_violations,
+    event_bound_violations,
+    pmf_audit_error
+  )
+```
+
+Run analysis
+```{r, eval=RUN_GROUPED_CV}
+# cv_outputs <- purrr::map(
+#   seq_len(N_GROUPED_FOLDS),
+#   function(fold_number) {
+#     fold_validation_ids <- cv_folds |>
+#       filter(fold == fold_number) |>
+#       pull(ID)
+# 
+#     fold_training <- training_data |>
+#       filter(!ID %in% fold_validation_ids)
+#     fold_validation <- training_data |>
+#       filter(ID %in% fold_validation_ids)
+# 
+#     fold_fits <- purrr::imap(
+#       model_specs,
+#       function(specification, model_name) {
+#         fit_count_model(
+#           formula = primary_formula,
+#           data = fold_training,
+#           family = specification$family,
+#           methods = specification$method,
+#           ndraws = specification$ndraws,
+#           max_iterations = MAX_ITERATIONS
+#         )
+#       }
+#     )
+# 
+#     fold_fit_log <- purrr::imap_dfr(
+#       fold_fits,
+#       function(result, model_name) {
+#         result$attempts |>
+#           mutate(
+#             fold = fold_number,
+#             model = model_name,
+#             .before = 1
+#           )
+#       }
+#     )
+# 
+#     fold_predictions <- purrr::imap_dfr(
+#       fold_fits,
+#       function(result, model_name) {
+#         if (is.null(result$model)) return(tibble())
+# 
+#         prediction_level_data(
+#           result$model,
+#           model_name,
+#           fold_validation
+#         ) |>
+#           mutate(fold = fold_number, .before = 1)
+#       }
+#     )
+# 
+#     list(
+#       fit_log = fold_fit_log,
+#       predictions = fold_predictions
+#     )
+#   }
+# )
+# Avoid oversubscription when several R workers are active.
+Sys.setenv(
+  OMP_NUM_THREADS = "1",
+  OPENBLAS_NUM_THREADS = "1",
+  MKL_NUM_THREADS = "1",
+  VECLIB_MAXIMUM_THREADS = "1"
+)
+
+future::plan(
+  future::multisession,
+  workers = CV_WORKERS
+)
+
+cv_outputs <- furrr::future_map(
+  seq_len(N_GROUPED_FOLDS),
+  run_cv_fold,
+  force_rerun = CV_FORCE_RERUN,
+  .progress = TRUE,
+  .options = furrr::furrr_options(
+    seed = TRUE,
+    globals = TRUE,
+    packages = c(
+      "flexCountReg",
+      "dplyr",
+      "tidyr",
+      "tibble",
+      "purrr",
+      "modelr",
+      "randtoolbox",
+      "poilog"
+    )
+  )
+)
+
+future::plan(
+  future::sequential
+)
+
+
+cv_fit_log <- purrr::map_dfr(cv_outputs, "fit_log")
+cv_prediction_data <- purrr::map_dfr(cv_outputs, "predictions")
+
+cv_fold_results <- summarise_prediction_performance(
+  cv_prediction_data,
+  group_variables = c("fold", "model")
+)
+
+cv_pooled_results <- summarise_prediction_performance(
+  cv_prediction_data,
+  group_variables = "model"
+) |>
+  arrange(negative_log_score)
+
+cv_fold_summary <- cv_fold_results |>
+  group_by(model) |>
+  summarise(
+    folds = n(),
+    mean_negative_log_score = mean(negative_log_score),
+    sd_negative_log_score = sd(negative_log_score),
+    mean_MAE = mean(MAE),
+    sd_MAE = sd(MAE),
+    mean_RMSE = mean(RMSE),
+    sd_RMSE = sd(RMSE),
+    mean_zero_brier = mean(zero_brier),
+    sd_zero_brier = sd(zero_brier),
+    mean_tail_brier = mean(tail_brier),
+    sd_tail_brier = sd(tail_brier),
+    mean_observed_to_expected = mean(observed_to_expected),
+    sd_observed_to_expected = sd(observed_to_expected),
+    .groups = "drop"
+  ) |>
+  arrange(mean_negative_log_score)
+
+cv_paired <- paired_id_bootstrap(
+  prediction_data = cv_prediction_data,
+  reference_model = "NB2",
+  n_bootstraps = N_PAIRED_BOOTSTRAPS,
+  seed = CV_PAIRED_BOOTSTRAP_SEED
+)
+
+knitr::kable(
+  cv_pooled_results,
+  digits = 6,
+  caption = "Pooled grouped cross-validation performance."
+)
+
+knitr::kable(
+  cv_fold_summary,
+  digits = 6,
+  caption = "Fold-level grouped cross-validation summaries."
+)
+
+knitr::kable(
+  cv_paired$difference_intervals |>
+    filter(metric %in% c(
+      "negative_log_score", "MAE", "RMSE",
+      "zero_brier", "tail_brier"
+    )),
+  digits = 6,
+  caption = paste0(
+    "Paired location-block bootstrap differences in out-of-fold ",
+    "performance relative to NB2."
+  )
+)
+
+readr::write_csv(
+  cv_fit_log,
+  file.path(TABLE_DIR, "grouped_cv_fit_attempt_log.csv")
+)
+readr::write_csv(
+  cv_prediction_data,
+  file.path(DATA_DIR, "grouped_cv_prediction_data.csv")
+)
+readr::write_csv(
+  cv_fold_results,
+  file.path(TABLE_DIR, "grouped_cv_fold_results.csv")
+)
+readr::write_csv(
+  cv_pooled_results,
+  file.path(TABLE_DIR, "grouped_cv_pooled_results.csv")
+)
+readr::write_csv(
+  cv_fold_summary,
+  file.path(TABLE_DIR, "grouped_cv_fold_summary.csv")
+)
+readr::write_csv(
+  cv_paired$difference_intervals,
+  file.path(TABLE_DIR, "grouped_cv_paired_differences_vs_nb2.csv")
+)
+saveRDS(
+  cv_outputs,
+  file.path(MODEL_DIR, "grouped_cv_outputs.rds")
+)
+```
+```{r, eval=RUN_GROUPED_CV}
+cv_pmf_audit <- cv_fit_log |>
+  select(
+    fold,
+    model,
+    family,
+    method,
+    basic_usable,
+    pmf_pass,
+    usable,
+    log_likelihood,
+    checked_support_maximum,
+    maximum_partial_mass,
+    partial_mass_violations,
+    event_bound_violations,
+    nonfinite_count,
+    out_of_range_count,
+    pmf_audit_error
+  ) |>
+  arrange(
+    fold,
+    model,
+    desc(usable),
+    desc(log_likelihood)
+  )
+
+readr::write_csv(
+  cv_pmf_audit,
+  file.path(
+    TABLE_DIR,
+    "grouped_cv_pmf_audit.csv"
+  )
+)
+
+knitr::kable(
+  cv_pmf_audit,
+  digits = 8,
+  caption = paste0(
+    "Probability-mass-function coherence checks for all grouped ",
+    "cross-validation model-fitting attempts."
+  )
+)
+```
+
+```{r, eval=RUN_GROUPED_CV}
+stopifnot(
+  all(required_pmf_columns %in% names(cv_fit_log))
+)
+
+cv_retained_attempts <- cv_fit_log |>
+  filter(usable)
+
+stopifnot(
+  all(cv_retained_attempts$pmf_pass),
+  all(cv_retained_attempts$partial_mass_violations == 0L),
+  all(cv_retained_attempts$event_bound_violations == 0L),
+  all(cv_retained_attempts$nonfinite_count == 0L),
+  all(cv_retained_attempts$out_of_range_count == 0L),
+  all(
+    cv_retained_attempts$maximum_partial_mass <=
+      1 + PMF_MASS_TOLERANCE
+  )
+)
+```
+
+
+
+Additional Sichel diagnostics
+```{r, eval=RUN_GROUPED_CV}
+sichel_cv_diagnostic <- cv_prediction_data |>
+  filter(model == "Sichel") |>
+  mutate(
+    probability_observed = exp(log_probability_observed),
+    probability_upper_bound = if_else(
+      y == 0L,
+      p_zero,
+      1 - p_zero
+    ),
+    probability_above_one =
+      probability_observed > 1 + 1e-10,
+    event_bound_violation =
+      probability_observed >
+        probability_upper_bound + 1e-10
+  ) |>
+  group_by(fold) |>
+  summarise(
+    n = n(),
+    negative_log_score =
+      -mean(log_probability_observed),
+    minimum_probability_observed =
+      min(probability_observed, na.rm = TRUE),
+    maximum_probability_observed =
+      max(probability_observed, na.rm = TRUE),
+    minimum_p_zero =
+      min(p_zero, na.rm = TRUE),
+    maximum_p_zero =
+      max(p_zero, na.rm = TRUE),
+    probabilities_above_one =
+      sum(probability_above_one, na.rm = TRUE),
+    event_bound_violations =
+      sum(event_bound_violation, na.rm = TRUE),
+    nonfinite_log_probabilities =
+      sum(!is.finite(log_probability_observed)),
+    .groups = "drop"
+  )
+
+knitr::kable(
+  sichel_cv_diagnostic,
+  digits = 8,
+  caption = "Fold-specific validity checks for Sichel predictive probabilities."
+)
+```
+
+
+
+# Location-block bootstrap parameter uncertainty
+
+This analysis resamples complete ID histories (controlled by `RUN_BLOCK_BOOTSTRAP`). The full bootstrap should be run only after the primary model set is finalized.
+
+```{r location-block-bootstrap, eval=RUN_BLOCK_BOOTSTRAP, cache=TRUE}
+set.seed(BOOTSTRAP_SEED)
+N_BOOTSTRAPS <- 1000L
+
+bootstrap_ids <- sort(unique(training_data$ID))
+
+block_bootstrap_results <- purrr::map_dfr(
+  seq_len(N_BOOTSTRAPS),
+  function(bootstrap_index) {
+    sampled_ids <- sample(bootstrap_ids, length(bootstrap_ids), replace = TRUE)
+
+    bootstrap_data <- purrr::map2_dfr(
+      sampled_ids,
+      seq_along(sampled_ids),
+      function(id_value, replicate_id) {
+        training_data |>
+          filter(ID == id_value) |>
+          mutate(bootstrap_ID = replicate_id)
+      }
+    )
+
+    fit <- tryCatch(
+      countreg(
+        primary_formula,
+        data = bootstrap_data,
+        family = "NB2",
+        method = "BFGS",
+        max.iters = MAX_ITERATIONS
+      ),
+      error = function(e) NULL
+    )
+
+    if (is.null(fit) || !is_usable_countreg_fit(fit)) {
+      return(tibble(
+        bootstrap = bootstrap_index,
+        usable = FALSE
+      ))
+    }
+
+    tibble(
+      bootstrap = bootstrap_index,
+      usable = TRUE,
+      parameter = names(fit$model$estimate),
+      estimate = as.numeric(fit$model$estimate)
+    )
+  }
+)
+
+readr::write_csv(
+  block_bootstrap_results,
+  file.path(TABLE_DIR, "nb2_location_block_bootstrap.csv")
+)
+```
+
+```{r block-bootstrap-summary, eval=RUN_BLOCK_BOOTSTRAP}
+original_nb2_estimates <- tibble(
+  parameter = names(models$NB2$model$estimate),
+  original_estimate = as.numeric(models$NB2$model$estimate)
+)
+
+bootstrap_status <- block_bootstrap_results |>
+  distinct(bootstrap, usable)
+
+bootstrap_run_summary <- bootstrap_status |>
+  summarise(
+    attempted_replicates = n(),
+    usable_replicates = sum(usable),
+    failed_replicates = sum(!usable),
+    usable_percentage = 100 * mean(usable)
+  )
+
+bootstrap_parameter_summary <- block_bootstrap_results |>
+  filter(
+    usable,
+    !is.na(parameter),
+    is.finite(estimate)
+  ) |>
+  group_by(parameter) |>
+  summarise(
+    usable_replicates = n_distinct(bootstrap),
+    bootstrap_mean = mean(estimate),
+    bootstrap_se = sd(estimate),
+    lower_95 = quantile(
+      estimate,
+      0.025,
+      names = FALSE
+    ),
+    median = median(estimate),
+    upper_95 = quantile(
+      estimate,
+      0.975,
+      names = FALSE
+    ),
+    .groups = "drop"
+  ) |>
+  left_join(
+    original_nb2_estimates,
+    by = "parameter"
+  ) |>
+  mutate(
+    bootstrap_bias =
+      bootstrap_mean - original_estimate
+  ) |>
+  select(
+    parameter,
+    original_estimate,
+    usable_replicates,
+    bootstrap_mean,
+    bootstrap_bias,
+    bootstrap_se,
+    lower_95,
+    median,
+    upper_95
+  )
+
+print(
+  knitr::kable(
+    bootstrap_run_summary,
+    digits = 3,
+    caption = paste0(
+      "Completion summary for the NB2 location-block bootstrap."
+    )
+  )
+)
+
+print(
+  knitr::kable(
+    bootstrap_parameter_summary,
+    digits = 5,
+    caption = paste0(
+      "Location-block bootstrap uncertainty for the ",
+      "primary NB2 specification."
+    )
+  )
+)
+
+readr::write_csv(
+  bootstrap_run_summary,
+  file.path(
+    TABLE_DIR,
+    "nb2_block_bootstrap_run_summary.csv"
+  )
+)
+
+readr::write_csv(
+  bootstrap_parameter_summary,
+  file.path(
+    TABLE_DIR,
+    "nb2_block_bootstrap_parameter_summary.csv"
+  )
+)
+```
+
+
+# Optional full-data refit
+
+The held-out validation analysis should be completed before enabling this section. A full-data refit may then be used to produce final descriptive EB estimates after the model-comparison decisions are frozen.
+
+```{r full-data-refit, eval=REFIT_SELECTED_MODELS_ON_FULL_DATA, cache=TRUE}
+full_data_models <- purrr::imap(
+  model_specs,
+  function(specification, model_name) {
+    fit_count_model(
+      formula = primary_formula,
+      data = washington_roads,
+      family = specification$family,
+      methods = specification$method,
+      ndraws = specification$ndraws,
+      max_iterations = MAX_ITERATIONS
+    )$model
+  }
+) |>
+  purrr::compact()
+
+saveRDS(full_data_models, file.path(MODEL_DIR, "full_data_candidate_models.rds"))
+```
+
+# Save analysis metadata and session information
+
+```{r save-session-information}
+analysis_metadata <- list(
+  run_time = Sys.time(),
+  split_seed = SPLIT_SEED,
+  cv_seed = CV_SEED,
+  residual_seed = RESIDUAL_SEED,
+  train_proportion = TRAIN_PROPORTION,
+  training_ids = training_ids,
+  validation_ids = setdiff(location_ids, training_ids),
+  grouped_cv_folds = cv_folds,
+  formulas = list(
+    base = base_formula,
+    primary = primary_formula,
+    shoulder = shoulder_formula,
+    yearly = year_adjusted_formula
+  ),
+  model_specs = model_specs,
+  eb_multi_year_method = paste(
+    "HSM window: annual SPF means and observed counts summed over each",
+    "location's observation window; EB applied once to the totals with the",
+    "annual dispersion parameters."
+  ),
+  configuration = list(
+    max_iterations = MAX_ITERATIONS,
+    default_ndraws = DEFAULT_NDRAWS,
+    pmf_ndraws = PMF_NDRAWS,
+    probability_floor = PROBABILITY_FLOOR,
+    pmf_mass_tolerance = PMF_MASS_TOLERANCE,
+    com_quadrature_nodes = COM_QUADRATURE_NODES
+  )
+)
+
+saveRDS(analysis_metadata, file.path(OUTPUT_ROOT, "analysis_metadata.rds"))
+writeLines(capture.output(sessionInfo()), file.path(LOG_DIR, "sessionInfo.txt"))
+writeLines(capture.output(package_versions), file.path(LOG_DIR, "package_versions.txt"))
+```

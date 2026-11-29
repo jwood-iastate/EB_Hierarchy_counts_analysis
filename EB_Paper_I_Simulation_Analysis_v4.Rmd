@@ -1,0 +1,4966 @@
+---
+title: "EB Paper I Simulation Analysis - v3"
+author: "Jonathan S. Wood, PhD"
+date: "2026-09-02"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    number_sections: true
+    code_folding: show
+    df_print: paged
+---
+
+```{r setup, include=FALSE}
+SIMULATION_CODE_VERSION <- "2026-11-19-v3.1-revision-figures"
+
+knitr::opts_chunk$set(
+  echo = TRUE,
+  message = FALSE,
+  warning = FALSE,
+  cache = FALSE,
+  fig.width = 9,
+  fig.height = 6,
+  dpi = 150
+)
+options(
+  scipen = 999,
+  dplyr.summarise.inform = FALSE,
+  width = 120
+)
+```
+
+```{r code-version}
+cat("Simulation code version:", SIMULATION_CODE_VERSION, "\n")
+```
+
+# Purpose
+
+This file implements the simulation study for Paper I. The simulations are designed to isolate the three methodological claims that cannot be resolved from marginal predictive fit alone:
+
+1. moment-matched mixed-Poisson models can have the same population mean, marginal variance, and best linear predictor but different exact posterior expected frequencies;
+2. the same generalized-Poisson marginal PMF can support different latent conditional mechanisms and therefore different EB targets; and
+3. underdispersion rules out ordinary positive Poisson mixing but does not rule out coherent latent expected-frequency heterogeneity under an explicitly non-Poisson conditional hierarchy.
+
+The simulation study has two levels. Oracle experiments isolate the hierarchy-specific probability calculations with known parameters. Empirically calibrated network experiments use the distribution of fitted annual crash means from the Washington roadway application to evaluate screening and ranking consequences in a realistic low-count setting. A smaller fitted-model layer provides a finite-sample robustness analysis after the oracle results are established.
+
+# Packages and output directories
+
+```{r packages}
+required_packages <- c(
+  "tidyverse",
+  "flexCountReg",
+  "statmod",
+  "future",
+  "furrr",
+  "knitr",
+  "scales"
+)
+
+missing_packages <- required_packages[
+  !vapply(required_packages, requireNamespace, logical(1), quietly = TRUE)
+]
+
+if (length(missing_packages) > 0L) {
+  stop(
+    "Install the following packages before running the simulation analysis: ",
+    paste(missing_packages, collapse = ", ")
+  )
+}
+
+library(tidyverse)
+library(flexCountReg)
+library(statmod)
+
+OUTPUT_ROOT <- "simulation_outputs"
+TABLE_DIR <- file.path(OUTPUT_ROOT, "tables")
+FIGURE_DIR <- file.path(OUTPUT_ROOT, "figures")
+DATA_DIR <- file.path(OUTPUT_ROOT, "data")
+CACHE_DIR <- file.path(OUTPUT_ROOT, "cache")
+
+purrr::walk(
+  c(OUTPUT_ROOT, TABLE_DIR, FIGURE_DIR, DATA_DIR, CACHE_DIR),
+  ~ dir.create(.x, recursive = TRUE, showWarnings = FALSE)
+)
+```
+
+# Simulation configuration
+
+```{r configuration}
+# Reproducibility seeds
+SEED_CALIBRATION <- 20260910L
+SEED_EXP1 <- 20260911L
+SEED_EXP1_NETWORK <- 20260912L
+SEED_EXP2_NETWORK <- 20260913L
+SEED_EXP3_NETWORK <- 20260914L
+SEED_FITTED <- 20260915L
+
+# Development versus final Monte Carlo sizes.
+FINAL_MODE <- TRUE
+
+N_ORACLE_DRAWS <- if (FINAL_MODE) 200000L else 25000L
+N_NETWORK_REPLICATIONS <- if (FINAL_MODE) 2000L else 250L
+N_NETWORK_SITES <- 500L
+N_FITTED_REPLICATIONS <- if (FINAL_MODE) 1000L else 100L
+
+# Parallel processing.
+physical_cores <- parallel::detectCores(logical = FALSE)
+if (!is.finite(physical_cores)) physical_cores <- 2L
+N_WORKERS <- min(4L, max(1L, physical_cores - 1L))
+
+# Screening rules. A fixed top-10 set is added because a 1% set can be too small
+# for networks of approximately 500 locations.
+SCREENING_PROPORTIONS <- c(0.05, 0.10)
+FIXED_TOP_K <- 10L
+
+# Shared mean grid. The low-count values are emphasized because the empirical
+# application is sparse, while the upper values reveal when hierarchy effects
+# become operationally important.
+MU_GRID <- c(0.10, 0.25, 0.50, 1, 2, 5, 10)
+
+# Experiment 1: NB2 versus PIG2 with Var(Lambda) = eta * mu^2.
+# eta = 0.25 is the empirically calibrated neighborhood; larger values are
+# deliberate stress scenarios. The eta = 0.20 cell is retained in the broader
+# oracle grid for continuity and sensitivity.
+ETA_GRID <- c(
+  0.05,
+  0.10,
+  0.20,
+  0.25,
+  0.50,
+  1.00,
+  2.00
+)
+
+ETA_NETWORK_GRID <- c(
+  0.25,
+  0.50,
+  1.00,
+  2.00
+)
+
+# Experiment 2: GP2 dependence. Approximately 0.08 is the empirical neighborhood.
+GP_ALPHA_GRID <- c(0.02, 0.05, 0.08, 0.15, 0.30, 0.50)
+GP_ALPHA_NETWORK_GRID <- c(0.08, 0.15, 0.30, 0.50)
+
+# Experiment 3: underdispersed COM-Poisson. The empirical COM fit is overdispersed,
+# so these values are intentionally outside the application and test the theory.
+COM_NU_GRID <- c(1.25, 1.50, 2.00, 3.00)
+COM_MU_GRID <- c(0.10, 0.25, 0.50, 1, 2, 5, 10)
+COM_NETWORK_NU <- c(1.50, 2.00, 3.00)
+COM_QUADRATURE_NODES <- if (FINAL_MODE) 64L else 32L
+
+# Numerical tolerances.
+PMF_TOLERANCE <- 1e-12
+MAX_SUPPORT <- 10000L
+BESSEL_FLOOR <- 1e-300
+
+# Common heatmat pallette
+COM_NETWORK_NU <- c(1.50, 2.00, 3.00)
+# Print-friendly sequential palette for heatmaps.
+# Low values are nearly white; high values are dark blue.
+# The monotonic light-to-dark progression also reproduces well in grayscale.
+HEATMAP_COLORS <- c(
+  "#f7fbff",
+  "#deebf7",
+  "#9ecae1",
+  "#4292c6",
+  "#084594"
+)
+
+# Fitted-model robustness layer. Development mode runs 100 replications per
+# scenario; set FALSE when only the oracle/network sections are needed.
+RUN_FITTED_LAYER <- TRUE
+```
+
+# Empirical calibration from the Washington roadway application
+
+The empirical application showed two features that are important for the simulation design. First, the fitted NB2/PIG2 quadratic heterogeneity is modest and the annual means are usually small, so the moment-matched NB2-PIG2 posterior differences were mathematically real but rarely changed high-priority rankings. Second, changing the GP2 latent target produced much larger posterior and ranking changes than changing among similar positive mixed-Poisson rate models. The simulations therefore retain an empirically calibrated low-count regime but deliberately extend dispersion and dependence beyond the fitted values.
+
+```{r empirical-calibration}
+set.seed(SEED_CALIBRATION)
+
+data("washington_roads", package = "flexCountReg")
+
+washington_roads <- washington_roads |>
+  mutate(
+    AADT10kplus = if_else(AADT > 10000, 1, 0)
+  )
+
+primary_formula <-
+  Total_crashes ~ lnaadt + lnlength + speed50 + AADT10kplus
+
+calibration_nb2 <- flexCountReg::countreg(
+  formula = primary_formula,
+  data = washington_roads,
+  family = "NB2",
+  method = "BFGS",
+  max.iters = 3000,
+  verbose = FALSE
+)
+
+empirical_mu_pool <- as.numeric(
+  predict(calibration_nb2, newdata = washington_roads)
+)
+
+nb2_parameter_vector <- calibration_nb2$model$estimate
+nb2_alpha_index <- match("ln(alpha)", names(nb2_parameter_vector))
+
+if (is.na(nb2_alpha_index)) {
+  stop("Could not locate `ln(alpha)` in the calibration NB2 model.")
+}
+
+empirical_eta <- exp(nb2_parameter_vector[[nb2_alpha_index]])
+
+# A discrete empirical mean pool preserves the low-count shape while making
+# network simulations, especially GP2 support calculations, much faster.
+empirical_network_mu_pool <- unique(c(
+  min(empirical_mu_pool),
+  quantile(
+    empirical_mu_pool,
+    probs = seq(0.005, 0.995, length.out = 100L),
+    names = FALSE
+  ),
+  max(empirical_mu_pool)
+))
+
+calibration_summary <- tibble(
+  quantity = c(
+    "Observed mean annual crashes",
+    "Observed zero proportion",
+    "Fitted NB2 eta",
+    "Minimum fitted annual mean",
+    "25th percentile fitted annual mean",
+    "Median fitted annual mean",
+    "75th percentile fitted annual mean",
+    "Maximum fitted annual mean"
+  ),
+  value = c(
+    mean(washington_roads$Total_crashes),
+    mean(washington_roads$Total_crashes == 0),
+    empirical_eta,
+    min(empirical_mu_pool),
+    quantile(empirical_mu_pool, 0.25, names = FALSE),
+    median(empirical_mu_pool),
+    quantile(empirical_mu_pool, 0.75, names = FALSE),
+    max(empirical_mu_pool)
+  )
+)
+
+knitr::kable(
+  calibration_summary,
+  digits = 6,
+  caption = "Empirical quantities used to calibrate the simulation design."
+)
+
+readr::write_csv(
+  calibration_summary,
+  file.path(TABLE_DIR, "simulation_empirical_calibration.csv")
+)
+
+saveRDS(
+  list(
+    mu_pool = empirical_mu_pool,
+    network_mu_pool = empirical_network_mu_pool,
+    eta = empirical_eta,
+    beta = nb2_parameter_vector,
+    formula = primary_formula
+  ),
+  file.path(DATA_DIR, "simulation_calibration.rds")
+)
+```
+
+# General helpers
+
+```{r general-helpers}
+safe_spearman <- function(x, y) {
+  if (length(unique(x)) < 2L || length(unique(y)) < 2L) {
+    return(NA_real_)
+  }
+  suppressWarnings(cor(x, y, method = "spearman"))
+}
+
+top_index <- function(score, proportion = NULL, k = NULL) {
+  n <- length(score)
+
+  if (!is.null(proportion)) {
+    k <- max(1L, ceiling(proportion * n))
+  }
+
+  if (is.null(k)) {
+    stop("Supply either `proportion` or `k`.")
+  }
+
+  k <- min(as.integer(k), n)
+  order(score, decreasing = TRUE)[seq_len(k)]
+}
+
+top_overlap <- function(score_a, score_b, proportion = NULL, k = NULL) {
+  a <- top_index(score_a, proportion = proportion, k = k)
+  b <- top_index(score_b, proportion = proportion, k = k)
+  length(intersect(a, b)) / length(a)
+}
+
+top_recall_truth <- function(score, truth, proportion = NULL, k = NULL) {
+  estimated <- top_index(score, proportion = proportion, k = k)
+  true_top <- top_index(truth, proportion = proportion, k = k)
+  length(intersect(estimated, true_top)) / length(true_top)
+}
+
+summarise_point_error <- function(estimate, truth) {
+  error <- estimate - truth
+
+  tibble(
+    bias = mean(error),
+    MAE = mean(abs(error)),
+    RMSE = sqrt(mean(error^2)),
+    MSE = mean(error^2)
+  )
+}
+
+bessel_ratio_scaled <- function(argument, numerator_order, denominator_order) {
+  numerator <- besselK(
+    argument,
+    nu = numerator_order,
+    expon.scaled = TRUE
+  )
+
+  denominator <- besselK(
+    argument,
+    nu = denominator_order,
+    expon.scaled = TRUE
+  )
+
+  ratio <- numerator / denominator
+  ratio[!is.finite(ratio)] <- NA_real_
+  ratio
+}
+
+log_sum_exp <- function(x) {
+  m <- max(x)
+  m + log(sum(exp(x - m)))
+}
+
+future::plan(
+  future::multisession,
+  workers = N_WORKERS
+)
+```
+
+# Experiment 1: same mean and variance, different mixed-Poisson hierarchies
+
+## Hierarchies and estimators
+
+For every cell, both latent distributions satisfy
+
+\[
+E(\Lambda)=\mu,
+\qquad
+\operatorname{Var}(\Lambda)=\eta\mu^2,
+\]
+
+and therefore both count distributions satisfy
+
+\[
+E(Y)=\mu,
+\qquad
+\operatorname{Var}(Y)=\mu+\eta\mu^2.
+\]
+
+The NB2 hierarchy uses a gamma mixing distribution. The PIG2 hierarchy uses an inverse-Gaussian mixing distribution. Their best linear predictor is identical, but only the gamma-Poisson posterior is exactly affine in the observed count.
+
+```{r experiment1-functions}
+r_nb2_latent <- function(n, mu, eta) {
+  rgamma(
+    n,
+    shape = 1 / eta,
+    scale = eta * mu
+  )
+}
+
+r_pig2_latent <- function(n, mu, eta) {
+  statmod::rinvgauss(
+    n,
+    mean = mu,
+    shape = mu / eta
+  )
+}
+
+nb2_posterior <- function(y, mu, eta) {
+  posterior_mean <- mu * (1 + eta * y) / (1 + eta * mu)
+  posterior_variance <-
+    eta * mu^2 * (1 + eta * y) / (1 + eta * mu)^2
+
+  tibble(
+    mean = posterior_mean,
+    variance = posterior_variance
+  )
+}
+
+pig2_half_integer_ratio <- function(y, z) {
+  # R_y(z) = K_{y+1/2}(z) / K_{y-1/2}(z).  For integer y >= 0,
+  # R_0 = 1 and the modified-Bessel recurrence gives
+  # R_y = 1 / R_{y-1} + (2y - 1) / z.  This avoids overflow from
+  # evaluating high-order Bessel functions directly in stress scenarios.
+  y <- as.integer(y)
+
+  if (length(y) != 1L || y < 0L || !is.finite(z) || z <= 0) {
+    stop("`y` must be a nonnegative integer and `z` must be positive.")
+  }
+
+  ratio <- 1
+
+  if (y == 0L) {
+    return(ratio)
+  }
+
+  for (k in seq_len(y)) {
+    ratio <- 1 / ratio + (2 * k - 1) / z
+  }
+
+  ratio
+}
+
+pig2_posterior <- function(y, mu, eta) {
+  y <- as.integer(y)
+  mu <- rep_len(mu, length(y))
+  eta <- rep_len(eta, length(y))
+
+  z <- sqrt(1 + 2 * eta * mu) / eta
+
+  ratio_1 <- mapply(
+    pig2_half_integer_ratio,
+    y = y,
+    z = z,
+    SIMPLIFY = TRUE,
+    USE.NAMES = FALSE
+  )
+
+  ratio_next <- mapply(
+    pig2_half_integer_ratio,
+    y = y + 1L,
+    z = z,
+    SIMPLIFY = TRUE,
+    USE.NAMES = FALSE
+  )
+
+  ratio_2 <- ratio_1 * ratio_next
+
+  posterior_mean <-
+    mu / sqrt(1 + 2 * eta * mu) * ratio_1
+
+  posterior_second <-
+    mu^2 / (1 + 2 * eta * mu) * ratio_2
+
+  tibble(
+    mean = posterior_mean,
+    variance = pmax(0, posterior_second - posterior_mean^2)
+  )
+}
+
+common_blp <- function(y, mu, eta) {
+  weight_mu <- 1 / (1 + eta * mu)
+  weight_mu * mu + (1 - weight_mu) * y
+}
+
+simulate_exp1_cell <- function(mu, eta, dgp, n_draws, seed) {
+  set.seed(seed)
+
+  lambda <- switch(
+    dgp,
+    NB2 = r_nb2_latent(n_draws, mu = mu, eta = eta),
+    PIG2 = r_pig2_latent(n_draws, mu = mu, eta = eta),
+    stop("Unknown Experiment 1 DGP.")
+  )
+
+  y <- rpois(n_draws, lambda)
+
+  nb2 <- nb2_posterior(y, mu = mu, eta = eta)$mean
+  pig2 <- pig2_posterior(y, mu = mu, eta = eta)$mean
+  blp <- common_blp(y, mu = mu, eta = eta)
+
+  estimates <- tibble(
+    truth = lambda,
+    NB2_exact = nb2,
+    PIG2_exact = pig2,
+    BLP = blp
+  )
+
+  point_metrics <- estimates |>
+    pivot_longer(
+      cols = -truth,
+      names_to = "estimator",
+      values_to = "estimate"
+    ) |>
+    group_by(estimator) |>
+    summarise(
+      bias = mean(estimate - truth),
+      bias_MCSE = sd(estimate - truth) / sqrt(n()),
+      MAE = mean(abs(estimate - truth)),
+      MAE_MCSE = sd(abs(estimate - truth)) / sqrt(n()),
+      MSE = mean((estimate - truth)^2),
+      MSE_MCSE = sd((estimate - truth)^2) / sqrt(n()),
+      RMSE = sqrt(MSE),
+      .groups = "drop"
+    )
+
+  nb2_variance <- nb2_posterior(y, mu = mu, eta = eta)$variance
+  pig2_variance <- pig2_posterior(y, mu = mu, eta = eta)$variance
+
+  point_metrics <- point_metrics |>
+    mutate(
+      mean_reported_posterior_variance = case_when(
+        estimator == "NB2_exact" ~ mean(nb2_variance),
+        estimator == "PIG2_exact" ~ mean(pig2_variance),
+        TRUE ~ NA_real_
+      ),
+      MSE_to_reported_posterior_variance =
+        MSE / mean_reported_posterior_variance
+    )
+
+  correct_estimator <- if (dgp == "NB2") "NB2_exact" else "PIG2_exact"
+  correct_mse <- point_metrics |>
+    filter(estimator == correct_estimator) |>
+    pull(MSE)
+
+  point_metrics |>
+    mutate(
+      mu = mu,
+      eta = eta,
+      dgp = dgp,
+      correct_estimator = correct_estimator,
+      excess_MSE_vs_correct = MSE - correct_mse,
+      MSE_ratio_vs_correct = MSE / correct_mse,
+      mean_abs_NB2_PIG2_difference = mean(abs(nb2 - pig2)),
+      max_abs_NB2_PIG2_difference = max(abs(nb2 - pig2)),
+      .before = 1
+    )
+}
+```
+
+## Oracle grid
+
+```{r experiment1-oracle}
+exp1_grid <- tidyr::crossing(
+  mu = MU_GRID,
+  eta = ETA_GRID,
+  dgp = c("NB2", "PIG2")
+) |>
+  mutate(
+    job_id = row_number(),
+    seed = SEED_EXP1 + job_id
+  )
+
+exp1_oracle <- furrr::future_pmap_dfr(
+  exp1_grid,
+  function(mu, eta, dgp, job_id, seed) {
+    simulate_exp1_cell(
+      mu = mu,
+      eta = eta,
+      dgp = dgp,
+      n_draws = N_ORACLE_DRAWS,
+      seed = seed
+    )
+  },
+  .options = furrr::furrr_options(seed = TRUE)
+)
+
+readr::write_csv(
+  exp1_oracle,
+  file.path(TABLE_DIR, "experiment1_oracle_metrics.csv")
+)
+
+knitr::kable(
+  exp1_oracle |>
+    filter(
+      eta %in% c(0.25, 1.00),
+      mu %in% c(0.50, 2, 5)
+    ),
+  digits = 6,
+  caption = "Selected oracle results for Experiment 1."
+)
+```
+
+## Experiment 1 heatmaps
+
+```{r experiment1-heatmaps, fig.height=7}
+exp1_heatmap <- exp1_oracle |>
+  filter(estimator %in% c("PIG2_exact", "BLP")) |>
+  mutate(
+    comparison = case_when(
+      dgp == "NB2" & estimator == "PIG2_exact" ~ "PIG2 exact under NB2 truth",
+      dgp == "NB2" & estimator == "BLP" ~ "BLP under NB2 truth",
+      dgp == "PIG2" & estimator == "NB2_exact" ~ "NB2 exact under PIG2 truth",
+      dgp == "PIG2" & estimator == "BLP" ~ "BLP under PIG2 truth",
+      TRUE ~ paste(dgp, estimator)
+    )
+  )
+
+# A cleaner comparison table is created explicitly because NB2_exact equals BLP.
+exp1_heatmap <- bind_rows(
+  exp1_oracle |>
+    filter(dgp == "NB2", estimator == "PIG2_exact") |>
+    mutate(comparison = "PIG2 posterior used when NB2 is true"),
+  exp1_oracle |>
+    filter(dgp == "PIG2", estimator == "NB2_exact") |>
+    mutate(comparison = "NB2/BLP used when PIG2 is true")
+)
+
+# Use the midpoint of the observed fill range to switch label colors.
+# This keeps labels readable on both light and dark cells.
+exp1_text_cut <- mean(
+  range(exp1_heatmap$MSE_ratio_vs_correct, na.rm = TRUE)
+)
+
+p_exp1 <- ggplot(
+  exp1_heatmap,
+  aes(x = factor(mu), y = factor(eta), fill = MSE_ratio_vs_correct)
+) +
+  geom_tile(
+    color = "white",
+    linewidth = 0.25
+  ) +
+  geom_text(
+    aes(
+      label = sprintf("%.3f", MSE_ratio_vs_correct),
+      color = MSE_ratio_vs_correct >= exp1_text_cut
+    ),
+    size = 3,
+    fontface = "bold"
+  ) +
+  facet_wrap(~ comparison) +
+  scale_fill_gradientn(
+    colors = HEATMAP_COLORS
+  ) +
+  scale_color_manual(
+    values = c(
+      `FALSE` = "black",
+      `TRUE` = "white"
+    ),
+    guide = "none"
+  ) +
+  labs(
+    x = expression(mu),
+    y = expression(eta),
+    fill = "MSE ratio",
+    title = "Risk penalty from using the wrong moment-matched hierarchy"
+  ) +
+  theme_minimal()
+
+print(p_exp1)
+
+ggsave(
+  file.path(FIGURE_DIR, "experiment1_wrong_hierarchy_mse_ratio.pdf"),
+  p_exp1,
+  device = grDevices::cairo_pdf,
+  width = 10,
+  height = 6
+)
+```
+
+## Empirically calibrated network screening
+
+```{r experiment1-network-functions}
+simulate_exp1_network <- function(
+    eta,
+    dgp,
+    mu_pool,
+    n_sites,
+    replication,
+    seed) {
+
+  set.seed(seed + replication)
+
+  mu <- sample(mu_pool, size = n_sites, replace = TRUE)
+
+  lambda <- switch(
+    dgp,
+    NB2 = r_nb2_latent(n_sites, mu = mu, eta = eta),
+    PIG2 = r_pig2_latent(n_sites, mu = mu, eta = eta),
+    stop("Unknown Experiment 1 network DGP.")
+  )
+
+  y <- rpois(n_sites, lambda)
+
+  nb2 <- nb2_posterior(y, mu = mu, eta = eta)$mean
+  pig2 <- pig2_posterior(y, mu = mu, eta = eta)$mean
+  blp <- common_blp(y, mu = mu, eta = eta)
+
+  base <- tibble(
+    eta = eta,
+    dgp = dgp,
+    replication = replication,
+    spearman_nb2_pig2 = safe_spearman(nb2, pig2),
+    spearman_nb2_truth = safe_spearman(nb2, lambda),
+    spearman_pig2_truth = safe_spearman(pig2, lambda),
+    spearman_blp_truth = safe_spearman(blp, lambda),
+    top10_overlap_nb2_pig2 = top_overlap(nb2, pig2, k = FIXED_TOP_K),
+    top10_recall_nb2_truth = top_recall_truth(nb2, lambda, k = FIXED_TOP_K),
+    top10_recall_pig2_truth = top_recall_truth(pig2, lambda, k = FIXED_TOP_K),
+    top10_recall_blp_truth = top_recall_truth(blp, lambda, k = FIXED_TOP_K)
+  )
+
+  proportion_results <- purrr::map_dfr(
+    SCREENING_PROPORTIONS,
+    function(screening_proportion) {
+      tibble(
+        eta = eta,
+        dgp = dgp,
+        replication = replication,
+        screening_proportion = screening_proportion,
+        overlap_nb2_pig2 = top_overlap(
+          nb2,
+          pig2,
+          proportion = screening_proportion
+        ),
+        recall_nb2_truth = top_recall_truth(
+          nb2,
+          lambda,
+          proportion = screening_proportion
+        ),
+        recall_pig2_truth = top_recall_truth(
+          pig2,
+          lambda,
+          proportion = screening_proportion
+        ),
+        recall_blp_truth = top_recall_truth(
+          blp,
+          lambda,
+          proportion = screening_proportion
+        )
+      )
+    }
+  )
+
+  list(base = base, proportion = proportion_results)
+}
+```
+
+```{r experiment1-network}
+exp1_network_grid <- tidyr::crossing(
+  eta = ETA_NETWORK_GRID,
+  dgp = c("NB2", "PIG2"),
+  replication = seq_len(N_NETWORK_REPLICATIONS)
+)
+
+exp1_network_list <- furrr::future_pmap(
+  exp1_network_grid,
+  function(eta, dgp, replication) {
+    simulate_exp1_network(
+      eta = eta,
+      dgp = dgp,
+      mu_pool = empirical_network_mu_pool,
+      n_sites = N_NETWORK_SITES,
+      replication = replication,
+      seed = SEED_EXP1_NETWORK
+    )
+  },
+  .options = furrr::furrr_options(seed = TRUE)
+)
+
+exp1_network_base <- purrr::map_dfr(exp1_network_list, "base")
+exp1_network_prop <- purrr::map_dfr(exp1_network_list, "proportion")
+
+exp1_network_summary <- exp1_network_prop |>
+  group_by(eta, dgp, screening_proportion) |>
+  summarise(
+    replications = n(),
+    mean_overlap_nb2_pig2 = mean(overlap_nb2_pig2),
+    MCSE_overlap_nb2_pig2 = sd(overlap_nb2_pig2) / sqrt(n()),
+    lower_overlap_nb2_pig2 = quantile(overlap_nb2_pig2, 0.025),
+    upper_overlap_nb2_pig2 = quantile(overlap_nb2_pig2, 0.975),
+    mean_recall_nb2_truth = mean(recall_nb2_truth),
+    MCSE_recall_nb2_truth = sd(recall_nb2_truth) / sqrt(n()),
+    mean_recall_pig2_truth = mean(recall_pig2_truth),
+    MCSE_recall_pig2_truth = sd(recall_pig2_truth) / sqrt(n()),
+    mean_recall_blp_truth = mean(recall_blp_truth),
+    MCSE_recall_blp_truth = sd(recall_blp_truth) / sqrt(n()),
+    .groups = "drop"
+  )
+
+readr::write_csv(
+  exp1_network_summary,
+  file.path(TABLE_DIR, "experiment1_network_screening_summary.csv")
+)
+
+knitr::kable(
+  exp1_network_summary,
+  digits = 4,
+  caption = "Empirically calibrated screening results for Experiment 1."
+)
+```
+
+# Experiment 2: same GP2 marginal PMF, different latent targets
+
+## GP2 marginal and hierarchy-specific posterior functions
+
+The generalized-Poisson marginal distribution is held fixed. One hierarchy treats the marginal as a positive Poisson mixture and targets the latent Poisson rate. The second uses the compound-Poisson/Borel representation and targets the conditional expected count given the number of primary events. Because the marginal PMF is identical, no predictive score based only on Y can distinguish the two hierarchies.
+
+```{r experiment2-functions}
+gp2_parameters <- function(mu, alpha) {
+  theta <- mu / (1 + alpha * mu)
+  xi <- alpha * mu / (1 + alpha * mu)
+
+  list(
+    theta = theta,
+    xi = xi,
+    variance_y = mu * (1 + alpha * mu)^2
+  )
+}
+
+gp2_cache <- new.env(parent = emptyenv())
+
+gp2_logpmf <- function(y, mu, alpha) {
+  pars <- gp2_parameters(mu, alpha)
+  y <- as.integer(y)
+  theta <- rep_len(pars$theta, length(y))
+  xi <- rep_len(pars$xi, length(y))
+
+  out <- numeric(length(y))
+  zero <- y == 0L
+
+  out[zero] <- -theta[zero]
+
+  positive <- !zero
+  yp <- y[positive]
+  theta_p <- theta[positive]
+  xi_p <- xi[positive]
+
+  out[positive] <-
+    log(theta_p) +
+    (yp - 1) * log(theta_p + xi_p * yp) -
+    theta_p -
+    xi_p * yp -
+    lgamma(yp + 1)
+
+  out
+}
+
+gp2_support <- function(mu, alpha, tolerance = PMF_TOLERANCE, max_support = MAX_SUPPORT) {
+  key <- paste0(
+    "gp|",
+    formatC(mu, digits = 13, format = "fg"),
+    "|",
+    formatC(alpha, digits = 13, format = "fg")
+  )
+
+  if (exists(key, envir = gp2_cache, inherits = FALSE)) {
+    return(get(key, envir = gp2_cache, inherits = FALSE))
+  }
+
+  initial_max <- max(50L, ceiling(mu + 10 * sqrt(mu * (1 + alpha * mu)^2) + 20))
+  support_max <- min(initial_max, max_support)
+
+  repeat {
+    y <- 0:support_max
+    logp <- gp2_logpmf(y, mu = mu, alpha = alpha)
+    p <- exp(logp)
+    retained_mass <- sum(p)
+
+    if (1 - retained_mass <= tolerance || support_max >= max_support) {
+      break
+    }
+
+    support_max <- min(max_support, support_max * 2L)
+  }
+
+  if (1 - retained_mass > 1e-8) {
+    warning(
+      "GP2 support truncation retained only ",
+      signif(retained_mass, 8),
+      " probability mass for mu=", mu,
+      ", alpha=", alpha, "."
+    )
+  }
+
+  out <- tibble(
+    y = y,
+    probability = p / retained_mass,
+    retained_mass_before_normalization = retained_mass,
+    support_maximum = support_max
+  )
+
+  assign(key, out, envir = gp2_cache)
+  out
+}
+
+gp2_poisson_mix_posterior <- function(y, mu, alpha) {
+  log_f_y <- gp2_logpmf(y, mu, alpha)
+  log_f_y1 <- gp2_logpmf(y + 1L, mu, alpha)
+  log_f_y2 <- gp2_logpmf(y + 2L, mu, alpha)
+
+  posterior_mean <-
+    (y + 1) * exp(log_f_y1 - log_f_y)
+
+  posterior_second <-
+    (y + 1) * (y + 2) * exp(log_f_y2 - log_f_y)
+
+  pars <- gp2_parameters(mu, alpha)
+  weight_mu <- mu / pars$variance_y
+  blp <- weight_mu * mu + (1 - weight_mu) * y
+
+  tibble(
+    mean = posterior_mean,
+    variance = pmax(0, posterior_second - posterior_mean^2),
+    blp = blp
+  )
+}
+
+gp2_borel_posterior <- function(y, mu, alpha) {
+  pars <- gp2_parameters(mu, alpha)
+  theta <- rep_len(pars$theta, length(y))
+  xi <- rep_len(pars$xi, length(y))
+
+  positive <- y >= 1L
+  p_primary <- rep(NA_real_, length(y))
+  p_primary[positive] <-
+    theta[positive] /
+    (theta[positive] + xi[positive] * y[positive])
+
+  expected_n <- ifelse(
+    y == 0L,
+    0,
+    1 + (y - 1) * p_primary
+  )
+
+  variance_n <- ifelse(
+    y <= 1L,
+    0,
+    (y - 1) * p_primary * (1 - p_primary)
+  )
+
+  posterior_mean <- expected_n / (1 - xi)
+  posterior_variance <- variance_n / (1 - xi)^2
+
+  weight_mu <- alpha * mu / (1 + alpha * mu)
+  blp <- weight_mu * mu + (1 - weight_mu) * y
+
+  tibble(
+    mean = posterior_mean,
+    variance = posterior_variance,
+    blp = blp
+  )
+}
+
+exp2_cell <- function(mu, alpha) {
+  support <- gp2_support(mu, alpha)
+  y <- support$y
+  p <- support$probability
+
+  mix <- gp2_poisson_mix_posterior(y, mu, alpha)
+  borel <- gp2_borel_posterior(y, mu, alpha)
+
+  # If the positive Poisson-mixture hierarchy is true, the risk of any function
+  # a(Y) can be evaluated without sampling the mixing distribution:
+  # E[Var(Lambda|Y) + {a(Y)-E(Lambda|Y)}^2].
+  risk_mix_exact <- sum(p * mix$variance)
+  risk_mix_borel <- sum(
+    p * (mix$variance + (borel$mean - mix$mean)^2)
+  )
+  risk_mix_borel_blp <- sum(
+    p * (mix$variance + (borel$blp - mix$mean)^2)
+  )
+
+  # Analogous risk when the Borel hierarchy is the true latent mechanism.
+  risk_borel_exact <- sum(p * borel$variance)
+  risk_borel_mix <- sum(
+    p * (borel$variance + (mix$mean - borel$mean)^2)
+  )
+  risk_borel_mix_blp <- sum(
+    p * (borel$variance + (mix$blp - borel$mean)^2)
+  )
+
+  tibble(
+    mu = mu,
+    alpha = alpha,
+    marginal_variance = gp2_parameters(mu, alpha)$variance_y,
+    retained_mass_before_normalization = support$retained_mass_before_normalization[[1L]],
+    support_maximum = support$support_maximum[[1L]],
+    poisson_mix_prior_mean = sum(p * mix$mean),
+    borel_prior_mean = sum(p * borel$mean),
+    poisson_mix_prior_mean_error = sum(p * mix$mean) - mu,
+    borel_prior_mean_error = sum(p * borel$mean) - mu,
+    mean_abs_target_difference = sum(p * abs(mix$mean - borel$mean)),
+    rms_target_difference = sqrt(sum(p * (mix$mean - borel$mean)^2)),
+    max_abs_target_difference = max(abs(mix$mean - borel$mean)),
+    poisson_mix_exact_risk = risk_mix_exact,
+    poisson_mix_risk_using_borel = risk_mix_borel,
+    poisson_mix_wrong_target_risk_ratio = risk_mix_borel / risk_mix_exact,
+    borel_exact_risk = risk_borel_exact,
+    borel_risk_using_poisson_mix = risk_borel_mix,
+    borel_wrong_target_risk_ratio = risk_borel_mix / risk_borel_exact,
+    poisson_mix_risk_using_borel_blp = risk_mix_borel_blp,
+    borel_risk_using_poisson_mix_blp = risk_borel_mix_blp
+  )
+}
+```
+
+## Exact oracle comparison
+
+```{r experiment2-oracle}
+exp2_grid <- tidyr::crossing(
+  mu = MU_GRID,
+  alpha = GP_ALPHA_GRID
+)
+
+exp2_oracle <- furrr::future_pmap_dfr(
+  exp2_grid,
+  exp2_cell,
+  .options = furrr::furrr_options(seed = TRUE)
+)
+
+stopifnot(
+  min(exp2_oracle$retained_mass_before_normalization) >= 1 - 1e-8,
+  max(abs(exp2_oracle$poisson_mix_prior_mean_error)) < 1e-7,
+  max(abs(exp2_oracle$borel_prior_mean_error)) < 1e-7
+)
+
+readr::write_csv(
+  exp2_oracle,
+  file.path(TABLE_DIR, "experiment2_same_marginal_different_targets.csv")
+)
+
+knitr::kable(
+  exp2_oracle |>
+    filter(alpha %in% c(0.08, 0.30), mu %in% c(0.50, 2, 5)),
+  digits = 6,
+  caption = "Selected exact results for Experiment 2."
+)
+```
+
+```{r experiment2-heatmap, fig.height=6}
+# Determine the label-color switch on the same log10 scale used for the fill.
+# With the current results, the cutoff is approximately 17.
+exp2_log_range <- range(
+  log10(exp2_oracle$poisson_mix_wrong_target_risk_ratio),
+  na.rm = TRUE
+)
+
+exp2_text_cut <- 10^mean(exp2_log_range)
+
+p_exp2 <- ggplot(
+  exp2_oracle,
+  aes(
+    x = factor(mu),
+    y = factor(alpha),
+    fill = poisson_mix_wrong_target_risk_ratio
+  )
+) +
+  geom_tile(
+    color = "white",
+    linewidth = 0.25
+  ) +
+  geom_text(
+    aes(
+      label = sprintf("%.2f", poisson_mix_wrong_target_risk_ratio),
+      color = poisson_mix_wrong_target_risk_ratio >= exp2_text_cut
+    ),
+    size = 3,
+    fontface = "bold"
+  ) +
+  scale_fill_gradientn(
+    colors = HEATMAP_COLORS,
+    trans = "log10",
+    breaks = c(1, 2, 5, 10, 25, 50, 100, 250),
+    labels = scales::label_number(accuracy = 1),
+    guide = guide_colorbar(barheight = grid::unit(12, "lines"))
+  ) +
+  scale_color_manual(
+    values = c(
+      `FALSE` = "black",
+      `TRUE` = "white"
+    ),
+    guide = "none"
+  ) +
+  # Reviewer 1, Comment 9 (Figure 2): outline the mu = 0.5, alpha = 0.08 cell
+  # discussed in the text and state the log10 fill mapping explicitly.
+  geom_tile(
+    data = exp2_oracle |>
+      filter(abs(mu - 0.5) < 1e-9, abs(alpha - 0.08) < 1e-9),
+    fill = NA,
+    color = "#eb6834",
+    linewidth = 1.2
+  ) +
+  labs(
+    x = expression(mu),
+    y = expression(alpha),
+    fill = "Risk ratio\n(log10 scale)",
+    title = "Cost of using the Borel target when the positive Poisson-mixture target is true",
+    subtitle = paste0(
+      "Cell values are ratios of Bayes risk (e.g., 12.33 = 12.33 times the oracle risk). ",
+      "Fill color is mapped on a log10 scale.\n",
+      "Outlined cell: mu = 0.5, alpha = 0.08, the empirical neighborhood discussed in the text."
+    )
+  ) +
+  theme_minimal() +
+  theme(plot.subtitle = element_text(size = 9))
+
+print(p_exp2)
+
+ggsave(
+  file.path(FIGURE_DIR, "experiment2_wrong_target_risk_ratio.pdf"),
+  p_exp2,
+  device = grDevices::cairo_pdf,
+  width = 8,
+  height = 5.5
+)
+```
+
+## Empirical-network ranking disagreement under an identical marginal distribution
+
+```{r experiment2-network-functions}
+r_gp2 <- function(n, mu, alpha) {
+  if (length(mu) == 1L) {
+    support <- gp2_support(mu, alpha)
+    return(sample(support$y, size = n, replace = TRUE, prob = support$probability))
+  }
+
+  vapply(
+    seq_len(n),
+    function(i) {
+      support <- gp2_support(mu[[i]], alpha)
+      sample(support$y, size = 1L, prob = support$probability)
+    },
+    integer(1)
+  )
+}
+
+simulate_exp2_network <- function(alpha, replication, mu_pool, n_sites, seed) {
+  set.seed(seed + replication)
+
+  mu <- sample(mu_pool, size = n_sites, replace = TRUE)
+  y <- r_gp2(n_sites, mu = mu, alpha = alpha)
+
+  mix <- gp2_poisson_mix_posterior(y, mu, alpha)$mean
+  borel <- gp2_borel_posterior(y, mu, alpha)$mean
+
+  base <- tibble(
+    alpha = alpha,
+    replication = replication,
+    spearman = safe_spearman(mix, borel),
+    top10_overlap = top_overlap(mix, borel, k = FIXED_TOP_K)
+  )
+
+  prop <- purrr::map_dfr(
+    SCREENING_PROPORTIONS,
+    function(screening_proportion) {
+      tibble(
+        alpha = alpha,
+        replication = replication,
+        screening_proportion = screening_proportion,
+        overlap = top_overlap(
+          mix,
+          borel,
+          proportion = screening_proportion
+        )
+      )
+    }
+  )
+
+  list(base = base, proportion = prop)
+}
+```
+
+```{r experiment2-network}
+exp2_network_grid <- tidyr::crossing(
+  alpha = GP_ALPHA_NETWORK_GRID,
+  replication = seq_len(N_NETWORK_REPLICATIONS)
+)
+
+exp2_network_list <- furrr::future_pmap(
+  exp2_network_grid,
+  function(alpha, replication) {
+    simulate_exp2_network(
+      alpha = alpha,
+      replication = replication,
+      mu_pool = empirical_network_mu_pool,
+      n_sites = N_NETWORK_SITES,
+      seed = SEED_EXP2_NETWORK
+    )
+  },
+  .options = furrr::furrr_options(seed = TRUE)
+)
+
+exp2_network_base <- purrr::map_dfr(exp2_network_list, "base")
+exp2_network_prop <- purrr::map_dfr(exp2_network_list, "proportion")
+
+exp2_network_summary <- exp2_network_prop |>
+  group_by(alpha, screening_proportion) |>
+  summarise(
+    replications = n(),
+    mean_overlap = mean(overlap),
+    MCSE_overlap = sd(overlap) / sqrt(n()),
+    lower_95 = quantile(overlap, 0.025),
+    upper_95 = quantile(overlap, 0.975),
+    .groups = "drop"
+  )
+
+exp2_network_base_summary <- exp2_network_base |>
+  group_by(alpha) |>
+  summarise(
+    replications = n(),
+    mean_spearman = mean(spearman),
+    MCSE_spearman = sd(spearman) / sqrt(n()),
+    mean_top10_overlap = mean(top10_overlap),
+    MCSE_top10_overlap = sd(top10_overlap) / sqrt(n()),
+    lower_top10_overlap = quantile(top10_overlap, 0.025),
+    upper_top10_overlap = quantile(top10_overlap, 0.975),
+    .groups = "drop"
+  )
+
+readr::write_csv(
+  exp2_network_summary,
+  file.path(TABLE_DIR, "experiment2_network_target_ranking_overlap.csv")
+)
+
+readr::write_csv(
+  exp2_network_base_summary,
+  file.path(TABLE_DIR, "experiment2_network_rank_correlation_top10.csv")
+)
+
+knitr::kable(
+  exp2_network_summary,
+  digits = 4,
+  caption = "Ranking overlap for two latent targets under the same GP2 marginal PMF."
+)
+
+knitr::kable(
+  exp2_network_base_summary,
+  digits = 4,
+  caption = "Rank correlation and fixed top-10 overlap for the two GP2 latent targets."
+)
+```
+
+# Experiment 3: underdispersion with a coherent non-Poisson hierarchy
+
+## COM-Poisson numerical functions
+
+The marginal distribution is COM-Poisson with exponent nu > 1. The unit-gap hierarchy uses conditional exponent rho = nu + 1. The posterior mixing variable satisfies
+
+\[
+S\mid Y=y \sim \operatorname{Gamma}(y+1,\text{ scale }\lambda),
+\]
+
+and the latent expected frequency is
+
+\[
+\Lambda(S)=m_{\nu+1}(S),
+\]
+
+where m_rho(.) denotes the COM-Poisson mean function with exponent rho.
+
+```{r cmp-functions}
+cmp_cache <- new.env(parent = emptyenv())
+
+cmp_distribution_lambda <- function(
+    lambda,
+    nu,
+    tolerance = PMF_TOLERANCE,
+    max_support = MAX_SUPPORT) {
+
+  if (!is.finite(lambda) || lambda <= 0) {
+    stop("COM-Poisson lambda must be positive and finite.")
+  }
+
+  if (!is.finite(nu) || nu <= 0) {
+    stop("COM-Poisson nu must be positive and finite.")
+  }
+
+  key <- paste0(
+    "d|",
+    formatC(lambda, digits = 13, format = "fg"),
+    "|",
+    formatC(nu, digits = 13, format = "fg")
+  )
+
+  if (exists(key, envir = cmp_cache, inherits = FALSE)) {
+    return(get(key, envir = cmp_cache, inherits = FALSE))
+  }
+
+  mode_approx <- lambda^(1 / nu)
+  support_max <- max(50L, ceiling(mode_approx + 12 * sqrt(mode_approx + 1) + 30))
+  support_max <- min(support_max, max_support)
+
+  repeat {
+    y <- 0:support_max
+    log_terms <- y * log(lambda) - nu * lgamma(y + 1)
+    log_z <- log_sum_exp(log_terms)
+    p <- exp(log_terms - log_z)
+
+    # The final 10 probabilities provide a conservative truncation diagnostic
+    # once the sequence is descending.
+    tail_window <- tail(p, min(10L, length(p)))
+    tail_small <- sum(tail_window) < tolerance
+    descending <- length(p) < 3L || all(diff(tail(p, min(10L, length(p)))) <= 0)
+
+    if ((tail_small && descending) || support_max >= max_support) {
+      break
+    }
+
+    support_max <- min(max_support, support_max * 2L)
+  }
+
+  p <- p / sum(p)
+
+  out <- tibble(
+    y = y,
+    probability = p
+  )
+
+  assign(key, out, envir = cmp_cache)
+  out
+}
+
+cmp_moments_lambda <- function(lambda, nu) {
+  dist <- cmp_distribution_lambda(lambda, nu)
+
+  mean_y <- sum(dist$y * dist$probability)
+  second <- sum(dist$y^2 * dist$probability)
+
+  list(
+    mean = mean_y,
+    variance = second - mean_y^2,
+    distribution = dist
+  )
+}
+
+cmp_lambda_from_mean <- function(mu, nu) {
+  if (!is.finite(mu) || mu <= 0) {
+    stop("Target COM-Poisson mean must be positive and finite.")
+  }
+
+  objective <- function(log_lambda) {
+    lambda <- exp(log_lambda)
+    cmp_moments_lambda(lambda, nu)$mean - mu
+  }
+
+  lower <- -20
+  upper <- max(2, log(mu + 1) * nu + 2)
+
+  while (objective(upper) < 0) {
+    upper <- upper + 2
+    if (upper > 40) {
+      stop("Could not bracket COM-Poisson lambda for mu=", mu, ", nu=", nu)
+    }
+  }
+
+  exp(uniroot(objective, interval = c(lower, upper), tol = 1e-10)$root)
+}
+
+cmp_mean_function <- function(lambda, nu) {
+  vapply(
+    lambda,
+    function(lam) cmp_moments_lambda(lam, nu)$mean,
+    numeric(1)
+  )
+}
+
+cmp_unit_gap_posterior_target <- function(
+    y,
+    lambda,
+    nu,
+    initial_nodes = COM_QUADRATURE_NODES,
+    maximum_nodes = 512L,
+    mean_relative_tolerance = 1e-9,
+    mean_absolute_tolerance = 1e-10,
+    variance_relative_tolerance = 1e-8,
+    variance_absolute_tolerance = 1e-9,
+    fallback_relative_tolerance = 1e-9,
+    fallback_absolute_tolerance = 1e-10) {
+
+  rho <- nu + 1
+
+  integrate_one_y <- function(y_value) {
+    evaluate_at_nodes <- function(nodes) {
+      quadrature <- statmod::gauss.quad.prob(
+        nodes,
+        dist = "gamma",
+        alpha = y_value + 1,
+        beta = 1
+      )
+
+      # If X ~ Gamma(y+1, scale=1), then S=lambda*X is the unit-gap posterior.
+      s <- lambda * quadrature$nodes
+      latent_mean <- cmp_mean_function(s, rho)
+
+      posterior_mean <- sum(
+        quadrature$weights * latent_mean
+      )
+
+      posterior_variance <- sum(
+        quadrature$weights *
+          (latent_mean - posterior_mean)^2
+      )
+
+      c(
+        mean = posterior_mean,
+        variance = posterior_variance
+      )
+    }
+
+    nodes <- as.integer(initial_nodes)
+    previous <- evaluate_at_nodes(nodes)
+
+    mean_converged <- FALSE
+    variance_converged <- FALSE
+    mean_change <- Inf
+    variance_change <- Inf
+
+    repeat {
+      next_nodes <- min(
+        2L * nodes,
+        as.integer(maximum_nodes)
+      )
+
+      current <- evaluate_at_nodes(next_nodes)
+
+      mean_change <- abs(
+        current[["mean"]] - previous[["mean"]]
+      )
+
+      variance_change <- abs(
+        current[["variance"]] - previous[["variance"]]
+      )
+
+      mean_tolerance <-
+        mean_absolute_tolerance +
+        mean_relative_tolerance * max(
+          abs(current[["mean"]]),
+          abs(previous[["mean"]])
+        )
+
+      variance_tolerance <-
+        variance_absolute_tolerance +
+        variance_relative_tolerance * max(
+          abs(current[["variance"]]),
+          abs(previous[["variance"]])
+        )
+
+      mean_converged <- mean_change <= mean_tolerance
+      variance_converged <- variance_change <= variance_tolerance
+
+      if (
+        (mean_converged && variance_converged) ||
+        next_nodes >= maximum_nodes
+      ) {
+        break
+      }
+
+      previous <- current
+      nodes <- next_nodes
+    }
+
+    # Preserve the Gaussian-quadrature diagnostics separately. The oracle
+    # calculations use posterior means AND posterior variances, so if either
+    # quantity has not met tolerance at the maximum node count, evaluate both
+    # with adaptive one-dimensional integration as a robust fallback.
+    gaussian_mean_converged <- mean_converged
+    gaussian_variance_converged <- variance_converged
+
+    fallback_used <- FALSE
+    fallback_mean_error <- NA_real_
+    fallback_variance_error <- NA_real_
+    fallback_mean_message <- NA_character_
+    fallback_variance_message <- NA_character_
+
+    if (!mean_converged || !variance_converged) {
+      posterior_mean_integrand <- function(x) {
+        latent_mean <- numeric(length(x))
+        positive <- x > 0
+
+        if (any(positive)) {
+          latent_mean[positive] <- cmp_mean_function(
+            lambda * x[positive],
+            rho
+          )
+        }
+
+        latent_mean * stats::dgamma(
+          x,
+          shape = y_value + 1,
+          rate = 1
+        )
+      }
+
+      fallback_mean <- tryCatch(
+        stats::integrate(
+          f = posterior_mean_integrand,
+          lower = 0,
+          upper = Inf,
+          rel.tol = fallback_relative_tolerance,
+          abs.tol = fallback_absolute_tolerance,
+          subdivisions = 2000L,
+          stop.on.error = FALSE
+        ),
+        error = function(e) NULL
+      )
+
+      mean_fallback_ok <-
+        !is.null(fallback_mean) &&
+        is.finite(fallback_mean$value) &&
+        is.finite(fallback_mean$abs.error) &&
+        identical(fallback_mean$message, "OK")
+
+      if (mean_fallback_ok) {
+        fallback_used <- TRUE
+        current[["mean"]] <- fallback_mean$value
+        fallback_mean_error <- fallback_mean$abs.error
+        fallback_mean_message <- fallback_mean$message
+        mean_converged <- TRUE
+
+        posterior_variance_integrand <- function(x) {
+          latent_mean <- numeric(length(x))
+          positive <- x > 0
+
+          if (any(positive)) {
+            latent_mean[positive] <- cmp_mean_function(
+              lambda * x[positive],
+              rho
+            )
+          }
+
+          (latent_mean - current[["mean"]])^2 *
+            stats::dgamma(
+              x,
+              shape = y_value + 1,
+              rate = 1
+            )
+        }
+
+        fallback_variance <- tryCatch(
+          stats::integrate(
+            f = posterior_variance_integrand,
+            lower = 0,
+            upper = Inf,
+            rel.tol = fallback_relative_tolerance,
+            abs.tol = fallback_absolute_tolerance,
+            subdivisions = 2000L,
+            stop.on.error = FALSE
+          ),
+          error = function(e) NULL
+        )
+
+        variance_fallback_ok <-
+          !is.null(fallback_variance) &&
+          is.finite(fallback_variance$value) &&
+          is.finite(fallback_variance$abs.error) &&
+          identical(fallback_variance$message, "OK")
+
+        if (variance_fallback_ok) {
+          current[["variance"]] <- max(
+            0,
+            fallback_variance$value
+          )
+          fallback_variance_error <- fallback_variance$abs.error
+          fallback_variance_message <- fallback_variance$message
+          variance_converged <- TRUE
+        } else {
+          variance_converged <- FALSE
+          if (!is.null(fallback_variance)) {
+            fallback_variance_error <- fallback_variance$abs.error
+            fallback_variance_message <- fallback_variance$message
+          }
+        }
+      } else {
+        mean_converged <- FALSE
+        if (!is.null(fallback_mean)) {
+          fallback_used <- TRUE
+          fallback_mean_error <- fallback_mean$abs.error
+          fallback_mean_message <- fallback_mean$message
+        }
+      }
+    }
+
+    tibble(
+      y = y_value,
+      posterior_mean = unname(current[["mean"]]),
+      posterior_variance = max(
+        0,
+        unname(current[["variance"]])
+      ),
+      quadrature_nodes = next_nodes,
+      gaussian_mean_converged = gaussian_mean_converged,
+      gaussian_variance_converged = gaussian_variance_converged,
+      quadrature_mean_converged = mean_converged,
+      quadrature_variance_converged = variance_converged,
+      quadrature_joint_converged =
+        mean_converged && variance_converged,
+      quadrature_mean_change = mean_change,
+      quadrature_variance_change = variance_change,
+      fallback_used = fallback_used,
+      fallback_mean_error = fallback_mean_error,
+      fallback_variance_error = fallback_variance_error,
+      fallback_mean_message = fallback_mean_message,
+      fallback_variance_message = fallback_variance_message
+    )
+  }
+
+  purrr::map_dfr(
+    y,
+    integrate_one_y
+  )
+}
+
+exp3_cell <- function(mu, nu) {
+  lambda <- cmp_lambda_from_mean(mu, nu)
+  marginal <- cmp_moments_lambda(lambda, nu)
+  support <- marginal$distribution
+
+  posterior <- cmp_unit_gap_posterior_target(
+    y = support$y,
+    lambda = lambda,
+    nu = nu
+  )
+
+  joined <- support |>
+    left_join(posterior, by = "y")
+
+  # Prior variance of the latent expected frequency follows from posterior
+  # second moments and the law of total variance.
+  posterior_implied_prior_mean <- sum(
+    joined$probability * joined$posterior_mean
+  )
+
+  latent_second <- sum(
+    joined$probability *
+      (joined$posterior_variance + joined$posterior_mean^2)
+  )
+
+  latent_variance <- latent_second - posterior_implied_prior_mean^2
+
+  coherent_weight_mu <-
+    1 - latent_variance / marginal$variance
+
+  coherent_blp <-
+    coherent_weight_mu * mu +
+    (1 - coherent_weight_mu) * joined$y
+
+  mechanical_weight_mu <- mu / marginal$variance
+  mechanical <-
+    mechanical_weight_mu * mu +
+    (1 - mechanical_weight_mu) * joined$y
+
+  mechanical_clipped <- pmax(0, mechanical)
+
+  risk <- function(estimator) {
+    sum(
+      joined$probability *
+        (
+          joined$posterior_variance +
+          (estimator - joined$posterior_mean)^2
+        )
+    )
+  }
+
+  exact_risk <- sum(joined$probability * joined$posterior_variance)
+  coherent_blp_risk <- risk(coherent_blp)
+  mechanical_risk <- risk(mechanical)
+  clipped_risk <- risk(mechanical_clipped)
+
+  summary <- tibble(
+    mu = mu,
+    nu = nu,
+    lambda = lambda,
+    marginal_variance = marginal$variance,
+    variance_to_mean_ratio = marginal$variance / mu,
+    posterior_implied_prior_mean = posterior_implied_prior_mean,
+    prior_mean_identity_error = posterior_implied_prior_mean - mu,
+    all_quadrature_mean_converged =
+      all(joined$quadrature_mean_converged),
+    all_quadrature_variance_converged =
+      all(joined$quadrature_variance_converged),
+    all_quadrature_joint_converged =
+      all(joined$quadrature_joint_converged),
+    gaussian_mean_convergence_rate =
+      mean(joined$gaussian_mean_converged),
+    gaussian_variance_convergence_rate =
+      mean(joined$gaussian_variance_converged),
+    fallback_rate = mean(joined$fallback_used),
+    maximum_fallback_mean_error = {
+      values <- joined$fallback_mean_error[
+        is.finite(joined$fallback_mean_error)
+      ]
+      if (length(values) == 0L) NA_real_ else max(values)
+    },
+    maximum_fallback_variance_error = {
+      values <- joined$fallback_variance_error[
+        is.finite(joined$fallback_variance_error)
+      ]
+      if (length(values) == 0L) NA_real_ else max(values)
+    },
+    maximum_quadrature_nodes = max(joined$quadrature_nodes),
+    maximum_quadrature_mean_change = max(
+      joined$quadrature_mean_change
+    ),
+    maximum_quadrature_variance_change = max(
+      joined$quadrature_variance_change
+    ),
+    latent_variance = latent_variance,
+    coherent_weight_mu = coherent_weight_mu,
+    coherent_weight_in_unit_interval =
+      coherent_weight_mu >= -1e-10 && coherent_weight_mu <= 1 + 1e-10,
+    mechanical_poisson_weight_mu = mechanical_weight_mu,
+    mechanical_weight_exceeds_one = mechanical_weight_mu > 1,
+    probability_mechanical_negative = sum(
+      joined$probability[mechanical < 0]
+    ),
+    exact_posterior_risk = exact_risk,
+    coherent_blp_risk = coherent_blp_risk,
+    mechanical_poisson_risk = mechanical_risk,
+    clipped_mechanical_risk = clipped_risk,
+    coherent_blp_risk_ratio = coherent_blp_risk / exact_risk,
+    mechanical_risk_ratio = mechanical_risk / exact_risk,
+    clipped_risk_ratio = clipped_risk / exact_risk,
+    mean_abs_exact_blp_difference = sum(
+      joined$probability *
+        abs(joined$posterior_mean - coherent_blp)
+    ),
+    mean_abs_exact_mechanical_difference = sum(
+      joined$probability *
+        abs(joined$posterior_mean - mechanical)
+    ),
+    max_abs_exact_blp_difference = max(
+      abs(joined$posterior_mean - coherent_blp)
+    ),
+    max_abs_exact_mechanical_difference = max(
+      abs(joined$posterior_mean - mechanical)
+    )
+  )
+
+  details <- joined |>
+    mutate(
+      mu = mu,
+      nu = nu,
+      lambda = lambda,
+      coherent_blp = coherent_blp,
+      mechanical_poisson = mechanical,
+      mechanical_clipped = mechanical_clipped,
+      coherent_weight_mu = coherent_weight_mu,
+      mechanical_weight_mu = mechanical_weight_mu,
+      .before = 1
+    )
+
+  list(summary = summary, details = details)
+}
+```
+
+## Underdispersion oracle grid
+
+```{r experiment3-oracle}
+exp3_grid <- tidyr::crossing(
+  mu = COM_MU_GRID,
+  nu = COM_NU_GRID
+)
+
+exp3_list <- furrr::future_pmap(
+  exp3_grid,
+  exp3_cell,
+  .options = furrr::furrr_options(seed = TRUE)
+)
+
+exp3_oracle <- purrr::map_dfr(exp3_list, "summary")
+exp3_details <- purrr::map_dfr(exp3_list, "details")
+
+exp3_failed_mean_integrals <- exp3_details |>
+  filter(!quadrature_mean_converged) |>
+  select(
+    mu,
+    nu,
+    lambda,
+    y,
+    probability,
+    posterior_mean,
+    quadrature_nodes,
+    gaussian_mean_converged,
+    quadrature_mean_change,
+    fallback_used,
+    fallback_mean_error,
+    fallback_mean_message
+  )
+
+exp3_failed_variance_integrals <- exp3_details |>
+  filter(!quadrature_variance_converged) |>
+  select(
+    mu,
+    nu,
+    lambda,
+    y,
+    probability,
+    posterior_variance,
+    quadrature_nodes,
+    gaussian_variance_converged,
+    quadrature_variance_change,
+    fallback_used,
+    fallback_variance_error,
+    fallback_variance_message
+  )
+
+# IMPORTANT: v3 does NOT require every Gaussian-quadrature support point to converge.
+# Rare failures are sent to adaptive integration; only failure of both methods stops the run.
+exp3_numerical_validation <- exp3_oracle |>
+  summarise(
+    maximum_prior_mean_identity_error =
+      max(abs(prior_mean_identity_error)),
+    all_posterior_means_converged =
+      all(all_quadrature_mean_converged),
+    all_posterior_variances_converged =
+      all(all_quadrature_variance_converged),
+    posterior_variance_convergence_rate =
+      mean(all_quadrature_variance_converged),
+    minimum_gaussian_mean_convergence_rate =
+      min(gaussian_mean_convergence_rate),
+    minimum_gaussian_variance_convergence_rate =
+      min(gaussian_variance_convergence_rate),
+    maximum_fallback_rate = max(fallback_rate),
+    maximum_fallback_mean_error = {
+      values <- maximum_fallback_mean_error[
+        is.finite(maximum_fallback_mean_error)
+      ]
+      if (length(values) == 0L) NA_real_ else max(values)
+    },
+    maximum_fallback_variance_error = {
+      values <- maximum_fallback_variance_error[
+        is.finite(maximum_fallback_variance_error)
+      ]
+      if (length(values) == 0L) NA_real_ else max(values)
+    },
+    maximum_quadrature_nodes =
+      max(maximum_quadrature_nodes),
+    maximum_quadrature_mean_change =
+      max(maximum_quadrature_mean_change),
+    maximum_quadrature_variance_change =
+      max(maximum_quadrature_variance_change),
+    failed_mean_integrals = nrow(exp3_failed_mean_integrals),
+    failed_variance_integrals = nrow(exp3_failed_variance_integrals),
+    failed_mean_probability_mass =
+      sum(exp3_failed_mean_integrals$probability),
+    failed_variance_probability_mass =
+      sum(exp3_failed_variance_integrals$probability),
+    all_coherent_weights_valid =
+      all(coherent_weight_in_unit_interval),
+    all_mechanical_weights_above_one =
+      all(mechanical_poisson_weight_mu > 1)
+  )
+
+print(
+  knitr::kable(
+    exp3_numerical_validation,
+    digits = 12,
+    caption = "Numerical validation of Experiment 3 posterior integration."
+  )
+)
+
+if (nrow(exp3_failed_mean_integrals) > 0L) {
+  readr::write_csv(
+    exp3_failed_mean_integrals,
+    file.path(DATA_DIR, "experiment3_failed_mean_integrals.csv")
+  )
+
+  print(
+    knitr::kable(
+      exp3_failed_mean_integrals,
+      digits = 12,
+      caption = "Experiment 3 posterior-mean integrations that failed both numerical methods."
+    )
+  )
+}
+
+if (nrow(exp3_failed_variance_integrals) > 0L) {
+  readr::write_csv(
+    exp3_failed_variance_integrals,
+    file.path(DATA_DIR, "experiment3_failed_variance_integrals.csv")
+  )
+
+  print(
+    knitr::kable(
+      exp3_failed_variance_integrals,
+      digits = 12,
+      caption = "Experiment 3 posterior-variance integrations that failed both numerical methods."
+    )
+  )
+}
+
+if (
+  exp3_numerical_validation$maximum_prior_mean_identity_error >= 1e-7
+) {
+  stop(
+    "Experiment 3 prior-mean identity error exceeds 1e-7.",
+    call. = FALSE
+  )
+}
+
+if (nrow(exp3_failed_mean_integrals) > 0L) {
+  stop(
+    "At least one Experiment 3 posterior mean failed both Gaussian quadrature and adaptive integration. See experiment3_failed_mean_integrals.csv.",
+    call. = FALSE
+  )
+}
+
+if (nrow(exp3_failed_variance_integrals) > 0L) {
+  stop(
+    "At least one Experiment 3 posterior variance failed both Gaussian quadrature and adaptive integration. See experiment3_failed_variance_integrals.csv.",
+    call. = FALSE
+  )
+}
+
+stopifnot(
+  exp3_numerical_validation$all_coherent_weights_valid,
+  exp3_numerical_validation$all_mechanical_weights_above_one
+)
+
+readr::write_csv(
+  exp3_oracle,
+  file.path(TABLE_DIR, "experiment3_underdispersion_oracle_summary.csv")
+)
+
+readr::write_csv(
+  exp3_details,
+  file.path(DATA_DIR, "experiment3_underdispersion_estimator_curves.csv")
+)
+
+knitr::kable(
+  exp3_oracle,
+  digits = 6,
+  caption = "Oracle results for the underdispersed COM-Poisson unit-gap hierarchy."
+)
+```
+
+```{r experiment3-plot, fig.height=7}
+plot_exp3 <- exp3_details |>
+  filter(
+    mu %in% c(0.5, 2, 5),
+    nu %in% c(1.5, 2, 3),
+    probability > 1e-8
+  ) |>
+  select(
+    mu,
+    nu,
+    y,
+    `Exact posterior` = posterior_mean,
+    `Coherent BLP` = coherent_blp,
+    `Mechanical Poisson weight` = mechanical_poisson
+  ) |>
+  pivot_longer(
+    cols = c(`Exact posterior`, `Coherent BLP`, `Mechanical Poisson weight`),
+    names_to = "estimator",
+    values_to = "estimate"
+  )
+
+exp3_estimator_colors <- c(
+  `Exact posterior` = "#2a78d6",
+  `Coherent BLP` = "#eb6834",
+  `Mechanical Poisson weight` = "#1baf7a"
+)
+
+# Reviewer 1, Comment 9 and Reviewer 2 (Section 5.5), Figure 3: one labeled
+# panel per (mu, nu) with its own axes, color plus line type for the
+# estimators, and the region where the mechanical Poisson weight produces a
+# negative estimate shaded and its negative points emphasized.
+exp3_panel_label <- function(mu, nu) {
+  sprintf("mu == %s*','~~nu == %s", as.character(mu), as.character(nu))
+}
+
+exp3_panel_levels <- tidyr::crossing(
+  nu = sort(unique(plot_exp3$nu)),
+  mu = sort(unique(plot_exp3$mu))
+) |>
+  mutate(label = exp3_panel_label(mu, nu)) |>
+  pull(label)
+
+plot_exp3 <- plot_exp3 |>
+  mutate(
+    estimator = factor(estimator, levels = names(exp3_estimator_colors)),
+    panel = factor(exp3_panel_label(mu, nu), levels = exp3_panel_levels)
+  )
+
+exp3_negative_points <- plot_exp3 |>
+  filter(estimator == "Mechanical Poisson weight", estimate < 0)
+
+p_exp3 <- ggplot(
+  plot_exp3,
+  aes(x = y, y = estimate, color = estimator, linetype = estimator)
+) +
+  annotate(
+    "rect",
+    xmin = -Inf,
+    xmax = Inf,
+    ymin = -Inf,
+    ymax = 0,
+    fill = "#f0efec"
+  ) +
+  geom_hline(yintercept = 0, color = "#52514e", linewidth = 0.3) +
+  geom_line(linewidth = 0.7) +
+  geom_point(size = 1.2) +
+  geom_point(
+    data = exp3_negative_points,
+    shape = 21,
+    size = 2.6,
+    stroke = 0.8,
+    fill = "#1baf7a",
+    color = "#0b0b0b",
+    show.legend = FALSE
+  ) +
+  facet_wrap(
+    ~ panel,
+    ncol = length(unique(plot_exp3$mu)),
+    scales = "free",
+    labeller = label_parsed
+  ) +
+  scale_color_manual(values = exp3_estimator_colors) +
+  scale_x_continuous(
+    breaks = function(limits) {
+      unique(floor(pretty(limits)))
+    }
+  ) +
+  scale_linetype_manual(
+    values = c(
+      `Exact posterior` = "solid",
+      `Coherent BLP` = "dashed",
+      `Mechanical Poisson weight` = "dotdash"
+    )
+  ) +
+  labs(
+    x = "Observed count",
+    y = "Estimated latent expected frequency",
+    color = "Estimator",
+    linetype = "Estimator",
+    title = "Underdispersion: coherent posterior versus a mechanical Poisson-based weight",
+    subtitle = paste0(
+      "Shaded region: estimates below zero. Outlined points mark negative estimates ",
+      "produced by the mechanical Poisson weight."
+    )
+  ) +
+  theme_bw() +
+  theme(
+    legend.position = "bottom",
+    strip.background = element_rect(fill = "#f0efec", color = NA),
+    panel.grid.minor = element_blank(),
+    plot.subtitle = element_text(size = 9)
+  )
+
+print(p_exp3)
+
+ggsave(
+  file.path(FIGURE_DIR, "experiment3_underdispersion_estimator_curves.pdf"),
+  p_exp3,
+  width = 11,
+  height = 8
+)
+```
+
+## Empirically shaped network experiment for underdispersion
+
+To retain an empirical low-count shape without evaluating the COM-Poisson hierarchy at hundreds of unique means, each sampled empirical mean is mapped to the nearest value in COM_MU_GRID. The approximation is used only for network-ranking summaries; all oracle risk calculations above use the exact requested mean.
+
+```{r experiment3-network-functions}
+nearest_grid_value <- function(x, grid) {
+  grid[vapply(
+    x,
+    function(value) which.min(abs(grid - value)),
+    integer(1)
+  )]
+}
+
+build_exp3_lookup <- function(nu, exp3_details) {
+  exp3_details |>
+    filter(nu == !!nu) |>
+    select(
+      mu,
+      y,
+      probability,
+      posterior_mean,
+      coherent_blp,
+      mechanical_poisson,
+      mechanical_clipped
+    )
+}
+
+simulate_exp3_network <- function(
+    nu,
+    replication,
+    mu_pool,
+    n_sites,
+    seed,
+    exp3_details) {
+
+  set.seed(seed + replication)
+
+  mu_raw <- sample(mu_pool, size = n_sites, replace = TRUE)
+  mu <- nearest_grid_value(mu_raw, COM_MU_GRID)
+
+  lookup <- build_exp3_lookup(nu, exp3_details)
+
+  sampled <- purrr::map_dfr(
+    seq_len(n_sites),
+    function(i) {
+      local <- lookup |>
+        filter(mu == !!mu[[i]])
+
+      y_value <- sample(
+        local$y,
+        size = 1L,
+        prob = local$probability
+      )
+
+      local |>
+        filter(y == y_value) |>
+        slice(1L) |>
+        mutate(site = i)
+    }
+  )
+
+  exact <- sampled$posterior_mean
+  blp <- sampled$coherent_blp
+  mechanical <- sampled$mechanical_poisson
+  clipped <- sampled$mechanical_clipped
+
+  purrr::map_dfr(
+    SCREENING_PROPORTIONS,
+    function(screening_proportion) {
+      tibble(
+        nu = nu,
+        replication = replication,
+        screening_proportion = screening_proportion,
+        exact_blp_overlap = top_overlap(
+          exact,
+          blp,
+          proportion = screening_proportion
+        ),
+        exact_mechanical_overlap = top_overlap(
+          exact,
+          mechanical,
+          proportion = screening_proportion
+        ),
+        exact_clipped_overlap = top_overlap(
+          exact,
+          clipped,
+          proportion = screening_proportion
+        ),
+        spearman_exact_blp = safe_spearman(exact, blp),
+        spearman_exact_mechanical = safe_spearman(exact, mechanical),
+        negative_mechanical_fraction = mean(mechanical < 0)
+      )
+    }
+  )
+}
+```
+
+```{r experiment3-network}
+exp3_network_grid <- tidyr::crossing(
+  nu = COM_NETWORK_NU,
+  replication = seq_len(N_NETWORK_REPLICATIONS)
+)
+
+exp3_network <- furrr::future_pmap_dfr(
+  exp3_network_grid,
+  function(nu, replication) {
+    simulate_exp3_network(
+      nu = nu,
+      replication = replication,
+      mu_pool = empirical_network_mu_pool,
+      n_sites = N_NETWORK_SITES,
+      seed = SEED_EXP3_NETWORK,
+      exp3_details = exp3_details
+    )
+  },
+  .options = furrr::furrr_options(seed = TRUE)
+)
+
+exp3_network_summary <- exp3_network |>
+  group_by(nu, screening_proportion) |>
+  summarise(
+    replications = n(),
+    mean_exact_blp_overlap = mean(exact_blp_overlap),
+    MCSE_exact_blp_overlap = sd(exact_blp_overlap) / sqrt(n()),
+    mean_exact_mechanical_overlap = mean(exact_mechanical_overlap),
+    MCSE_exact_mechanical_overlap = sd(exact_mechanical_overlap) / sqrt(n()),
+    mean_exact_clipped_overlap = mean(exact_clipped_overlap),
+    MCSE_exact_clipped_overlap = sd(exact_clipped_overlap) / sqrt(n()),
+    mean_spearman_exact_blp = mean(spearman_exact_blp),
+    MCSE_spearman_exact_blp = sd(spearman_exact_blp) / sqrt(n()),
+    mean_spearman_exact_mechanical = mean(spearman_exact_mechanical),
+    MCSE_spearman_exact_mechanical = sd(spearman_exact_mechanical) / sqrt(n()),
+    mean_negative_mechanical_fraction = mean(negative_mechanical_fraction),
+    MCSE_negative_mechanical_fraction = sd(negative_mechanical_fraction) / sqrt(n()),
+    .groups = "drop"
+  )
+
+readr::write_csv(
+  exp3_network_summary,
+  file.path(TABLE_DIR, "experiment3_underdispersion_network_summary.csv")
+)
+
+knitr::kable(
+  exp3_network_summary,
+  digits = 4,
+  caption = "Empirically shaped network-ranking consequences under underdispersion."
+)
+```
+
+# Cross-experiment manuscript summary
+
+```{r manuscript-summary}
+exp1_empirical_neighborhood <- exp1_oracle |>
+  filter(
+    eta == 0.25,
+    mu %in% c(0.25, 0.50, 1, 2, 5),
+    (dgp == "PIG2" & estimator == "NB2_exact") |
+      (dgp == "NB2" & estimator == "PIG2_exact")
+  ) |>
+  select(
+    experiment = dgp,
+    mu,
+    eta,
+    estimator,
+    MSE_ratio_vs_correct,
+    mean_abs_NB2_PIG2_difference,
+    max_abs_NB2_PIG2_difference
+  )
+
+exp2_empirical_neighborhood <- exp2_oracle |>
+  filter(
+    alpha == 0.08,
+    mu %in% c(0.25, 0.50, 1, 2, 5)
+  )
+
+exp3_core <- exp3_oracle |>
+  filter(
+    nu %in% c(1.50, 2.00),
+    mu %in% c(0.25, 0.50, 1, 2, 5)
+  )
+
+readr::write_csv(
+  exp1_empirical_neighborhood,
+  file.path(TABLE_DIR, "maintext_exp1_empirical_neighborhood.csv")
+)
+
+readr::write_csv(
+  exp2_empirical_neighborhood,
+  file.path(TABLE_DIR, "maintext_exp2_empirical_neighborhood.csv")
+)
+
+readr::write_csv(
+  exp3_core,
+  file.path(TABLE_DIR, "maintext_exp3_core.csv")
+)
+```
+
+# Optional fitted-model robustness layer
+
+The oracle experiments remain the primary simulations. This fitted layer asks a narrower robustness question: after estimating the population model from a finite sample with the same grouped roadway design used in the application, do the hierarchy-specific conclusions persist for an independent held-out set of locations? The empirical covariate matrix and the fixed 80/20 location split are retained. Outcomes and latent quantities are regenerated independently in every replication.
+
+The fitted layer evaluates six scenario types: NB2 and PIG2 data-generating hierarchies at eta = 0.25 and 1.00; GP2 marginals at alpha = 0.08 and 0.30; and underdispersed COM-Poisson marginals at nu = 1.50 and 2.00. NB2 and PIG2 are both fitted to Experiment 1 data. GP2 and COM-Poisson are fitted to their corresponding data-generating models. The same model-specific optimizers used in the empirical analysis are retained.
+
+```{r fitted-layer-helpers, eval=RUN_FITTED_LAYER}
+# -------------------------------------------------------------------------
+# Configuration
+# -------------------------------------------------------------------------
+
+FITTED_SPLIT_SEED <- 20260828L
+FITTED_TRAIN_PROPORTION <- 0.80
+FITTED_MAX_ITERATIONS <- 3000L
+FITTED_PMF_AUDIT_TOLERANCE <- 1e-8
+FITTED_PMF_AUDIT_MAX_COUNT <- 10L
+# Fitted COM posterior integration. The posterior mean is the substantive EB
+# quantity used in risk/ranking calculations; posterior variance is retained as
+# a secondary numerical diagnostic.
+FITTED_COM_QUADRATURE_NODES <- 64L
+FITTED_COM_QUADRATURE_MAX_NODES <- 512L
+FITTED_COM_MEAN_REL_TOL <- 1e-9
+FITTED_COM_MEAN_ABS_TOL <- 1e-10
+FITTED_COM_VARIANCE_REL_TOL <- 1e-8
+FITTED_COM_VARIANCE_ABS_TOL <- 1e-9
+FITTED_COM_FALLBACK_REL_TOL <- 1e-9
+FITTED_COM_FALLBACK_ABS_TOL <- 1e-10
+FITTED_COM_VARIANCE_STEP <- 1e-4
+
+# Increment this whenever fitted-layer numerical logic changes. This prevents
+# stale cached jobs from being mixed with results produced by the revised code.
+FITTED_CACHE_VERSION <- "v4_oracle_and_fitted_com_adaptive_integration"
+FITTED_FORCE_RERUN <- FALSE
+
+FITTED_CACHE_DIR <- file.path(
+  CACHE_DIR,
+  "fitted_layer",
+  FITTED_CACHE_VERSION
+)
+
+dir.create(
+  FITTED_CACHE_DIR,
+  recursive = TRUE,
+  showWarnings = FALSE
+)
+
+accepted_maxlik_codes <- c(0L, 1L, 2L, 3L, 8L)
+
+fitted_model_specs <- list(
+  NB2 = list(
+    family = "NB2",
+    method = "BFGS",
+    engine = "halton"
+  ),
+  PIG2 = list(
+    family = "PIG2",
+    method = "BFGS",
+    engine = "halton"
+  ),
+  GP2 = list(
+    family = "GP2",
+    method = "NM",
+    engine = "halton"
+  ),
+  COM = list(
+    family = "COM",
+    method = "BHHH",
+    engine = "halton"
+  )
+)
+
+# -------------------------------------------------------------------------
+# Fixed grouped design and true mean model
+# -------------------------------------------------------------------------
+
+simulation_design <- washington_roads |>
+  mutate(
+    mu_true = empirical_mu_pool
+  ) |>
+  arrange(ID, Year)
+
+location_ids <- sort(unique(simulation_design$ID))
+
+set.seed(FITTED_SPLIT_SEED)
+n_training_ids <- floor(
+  FITTED_TRAIN_PROPORTION * length(location_ids)
+)
+
+fitted_training_ids <- sample(
+  location_ids,
+  size = n_training_ids,
+  replace = FALSE
+)
+
+fitted_training_template <- simulation_design |>
+  filter(ID %in% fitted_training_ids) |>
+  arrange(ID, Year)
+
+fitted_validation_template <- simulation_design |>
+  filter(!ID %in% fitted_training_ids) |>
+  arrange(ID, Year)
+
+stopifnot(
+  length(intersect(
+    unique(fitted_training_template$ID),
+    unique(fitted_validation_template$ID)
+  )) == 0L,
+  nrow(fitted_training_template) +
+    nrow(fitted_validation_template) == nrow(simulation_design)
+)
+
+# Regression coefficients used to generate the mean model.
+true_model_matrix <- stats::model.matrix(
+  stats::delete.response(stats::terms(primary_formula)),
+  data = simulation_design
+)
+
+n_true_beta <- ncol(true_model_matrix)
+
+true_beta <- calibration_nb2$model$estimate[
+  seq_len(n_true_beta)
+]
+
+names(true_beta) <- colnames(true_model_matrix)
+
+mu_from_beta <- exp(
+  as.vector(true_model_matrix %*% true_beta)
+)
+
+# The calibration fit is NB2, so its systematic mean must agree with X beta.
+stopifnot(
+  max(abs(mu_from_beta - simulation_design$mu_true)) < 1e-8
+)
+
+validation_year_count <- fitted_validation_template |>
+  count(ID, name = "years")
+
+complete_validation_years <- max(validation_year_count$years)
+
+complete_validation_ids <- validation_year_count |>
+  filter(years == complete_validation_years) |>
+  pull(ID)
+
+fitted_design_summary <- tibble(
+  quantity = c(
+    "Training segment-years",
+    "Validation segment-years",
+    "Training locations",
+    "Validation locations",
+    "Complete-window validation locations"
+  ),
+  value = c(
+    nrow(fitted_training_template),
+    nrow(fitted_validation_template),
+    n_distinct(fitted_training_template$ID),
+    n_distinct(fitted_validation_template$ID),
+    length(complete_validation_ids)
+  )
+)
+
+knitr::kable(
+  fitted_design_summary,
+  caption = "Fixed grouped design used in the fitted simulation layer."
+)
+
+# -------------------------------------------------------------------------
+# Fitted-model extraction and PMF audit
+# -------------------------------------------------------------------------
+
+fitted_fit_is_basic_usable <- function(object) {
+  if (is.null(object) || !inherits(object, "flexCountReg")) {
+    return(FALSE)
+  }
+
+  fit <- object$model
+
+  estimates_ok <-
+    !is.null(fit$estimate) &&
+    all(is.finite(fit$estimate))
+
+  likelihood_ok <-
+    !is.null(fit$maximum) &&
+    is.finite(fit$maximum)
+
+  code <- fit$code
+  if (is.null(code)) code <- fit$convergence
+  if (is.null(code)) code <- fit$returnCode
+
+  code <- suppressWarnings(as.integer(code)[1L])
+
+  code_ok <-
+    is.na(code) ||
+    code %in% accepted_maxlik_codes
+
+  estimates_ok && likelihood_ok && code_ok
+}
+
+fitted_convergence_code <- function(object) {
+  if (is.null(object) || !inherits(object, "flexCountReg")) {
+    return(NA_integer_)
+  }
+
+  fit <- object$model
+  code <- fit$code
+  if (is.null(code)) code <- fit$convergence
+  if (is.null(code)) code <- fit$returnCode
+
+  suppressWarnings(as.integer(code)[1L])
+}
+
+extract_fitted_beta <- function(object) {
+  estimates <- object$model$estimate
+
+  if (length(estimates) < n_true_beta) {
+    stop("The fitted coefficient vector is shorter than the mean-model coefficient vector.")
+  }
+
+  out <- as.numeric(estimates[seq_len(n_true_beta)])
+  names(out) <- names(true_beta)
+  out
+}
+
+extract_fitted_distribution_parameter <- function(object) {
+  family <- object$model$family
+  estimates <- object$model$estimate
+  estimate_names <- names(estimates)
+
+  get_named <- function(parameter_name) {
+    index <- match(parameter_name, estimate_names)
+
+    if (is.na(index)) {
+      stop(
+        "Could not locate `",
+        parameter_name,
+        "` in the fitted ",
+        family,
+        " coefficient vector."
+      )
+    }
+
+    as.numeric(estimates[[index]])
+  }
+
+  switch(
+    family,
+    NB2 = list(
+      name = "eta",
+      value = exp(get_named("ln(alpha)"))
+    ),
+    PIG2 = list(
+      name = "eta",
+      value = exp(get_named("ln(eta)"))
+    ),
+    GP2 = list(
+      name = "alpha",
+      value = exp(get_named("ln(alpha+1)")) - 1
+    ),
+    COM = list(
+      name = "nu",
+      value = exp(get_named("ln(nu)"))
+    ),
+    stop("Unsupported fitted-layer family: ", family)
+  )
+}
+
+fitted_pmf_context <- function(object, data) {
+  family <- object$model$family
+  mu <- as.numeric(predict(object, newdata = data))
+  parameter <- extract_fitted_distribution_parameter(object)$value
+
+  if (any(!is.finite(mu) | mu <= 0)) {
+    stop("The fitted model produced nonpositive or nonfinite means.")
+  }
+
+  context <- list(
+    family = family,
+    mu = mu,
+    parameter = parameter
+  )
+
+  if (family == "COM") {
+    context$lambda <- flexCountReg:::find_lambda_vec_cpp(
+      mu,
+      rep(parameter, length(mu))
+    )
+  }
+
+  context
+}
+
+fitted_pmf_from_context <- function(context, y) {
+  n <- length(context$mu)
+  y <- rep_len(as.integer(y), n)
+
+  probability <- switch(
+    context$family,
+    NB2 = stats::dnbinom(
+      y,
+      size = 1 / context$parameter,
+      mu = context$mu
+    ),
+    PIG2 = flexCountReg::dpinvgaus(
+      y,
+      mu = context$mu,
+      eta = context$parameter,
+      form = "Type 2"
+    ),
+    GP2 = flexCountReg::dgp2(
+      y,
+      mu = context$mu,
+      alpha = context$parameter
+    ),
+    COM = flexCountReg::dcom(
+      y,
+      lambda = context$lambda,
+      nu = context$parameter
+    ),
+    stop("Unsupported PMF family: ", context$family)
+  )
+
+  as.numeric(probability)
+}
+
+fitted_pmf_coherence_audit <- function(
+    object,
+    data,
+    response = "Total_crashes",
+    maximum_checked_count = FITTED_PMF_AUDIT_MAX_COUNT,
+    tolerance = FITTED_PMF_AUDIT_TOLERANCE) {
+
+  if (!response %in% names(data)) {
+    stop("The fitted-layer response was not found in the supplied data.")
+  }
+
+  context <- fitted_pmf_context(object, data)
+  y_observed <- as.integer(data[[response]])
+
+  maximum_checked_count <- max(
+    as.integer(maximum_checked_count),
+    max(y_observed, na.rm = TRUE)
+  )
+
+  support <- 0:maximum_checked_count
+
+  probability_matrix <- vapply(
+    support,
+    function(k) fitted_pmf_from_context(context, k),
+    numeric(nrow(data))
+  )
+
+  p_observed <- fitted_pmf_from_context(
+    context,
+    y_observed
+  )
+
+  p_zero <- probability_matrix[, 1L]
+  partial_mass <- rowSums(probability_matrix)
+
+  event_bound <- ifelse(
+    y_observed == 0L,
+    p_zero,
+    1 - p_zero
+  )
+
+  nonfinite_count <- sum(
+    !is.finite(probability_matrix) |
+      !is.finite(p_observed)
+  )
+
+  out_of_range_count <- sum(
+    probability_matrix < -tolerance |
+      probability_matrix > 1 + tolerance,
+    na.rm = TRUE
+  )
+
+  partial_mass_violations <- sum(
+    partial_mass > 1 + tolerance,
+    na.rm = TRUE
+  )
+
+  event_bound_violations <- sum(
+    p_observed > event_bound + tolerance,
+    na.rm = TRUE
+  )
+
+  pass <- all(
+    nonfinite_count == 0L,
+    out_of_range_count == 0L,
+    partial_mass_violations == 0L,
+    event_bound_violations == 0L
+  )
+
+  tibble(
+    pmf_pass = pass,
+    checked_support_maximum = maximum_checked_count,
+    nonfinite_count = nonfinite_count,
+    out_of_range_count = out_of_range_count,
+    partial_mass_violations = partial_mass_violations,
+    event_bound_violations = event_bound_violations,
+    maximum_partial_mass = max(partial_mass, na.rm = TRUE),
+    maximum_probability = max(probability_matrix, na.rm = TRUE)
+  )
+}
+
+fit_fitted_layer_model <- function(
+    model_name,
+    data,
+    max_iterations = FITTED_MAX_ITERATIONS) {
+
+  specification <- fitted_model_specs[[model_name]]
+
+  if (is.null(specification)) {
+    stop("Unknown fitted-layer model: ", model_name)
+  }
+
+  start_time <- Sys.time()
+
+  fit <- tryCatch(
+    flexCountReg::countreg(
+      formula = primary_formula,
+      data = data,
+      family = specification$family,
+      method = specification$method,
+      max.iters = max_iterations,
+      ndraws = 2500L,
+      engine = specification$engine,
+      verbose = FALSE
+    ),
+    error = function(e) e
+  )
+
+  elapsed_seconds <- as.numeric(
+    difftime(Sys.time(), start_time, units = "secs")
+  )
+
+  if (inherits(fit, "error")) {
+    return(
+      list(
+        model = NULL,
+        log = tibble(
+          model = model_name,
+          family = specification$family,
+          method = specification$method,
+          basic_usable = FALSE,
+          pmf_pass = FALSE,
+          usable = FALSE,
+          log_likelihood = NA_real_,
+          convergence_code = NA_integer_,
+          elapsed_seconds = elapsed_seconds,
+          checked_support_maximum = NA_integer_,
+          nonfinite_count = NA_integer_,
+          out_of_range_count = NA_integer_,
+          partial_mass_violations = NA_integer_,
+          event_bound_violations = NA_integer_,
+          maximum_partial_mass = NA_real_,
+          maximum_probability = NA_real_,
+          error_message = conditionMessage(fit)
+        )
+      )
+    )
+  }
+
+  basic_usable <- fitted_fit_is_basic_usable(fit)
+
+  if (basic_usable) {
+    audit <- tryCatch(
+      fitted_pmf_coherence_audit(
+        object = fit,
+        data = data
+      ),
+      error = function(e) {
+        tibble(
+          pmf_pass = FALSE,
+          checked_support_maximum = NA_integer_,
+          nonfinite_count = NA_integer_,
+          out_of_range_count = NA_integer_,
+          partial_mass_violations = NA_integer_,
+          event_bound_violations = NA_integer_,
+          maximum_partial_mass = NA_real_,
+          maximum_probability = NA_real_,
+          audit_error = conditionMessage(e)
+        )
+      }
+    )
+  } else {
+    audit <- tibble(
+      pmf_pass = FALSE,
+      checked_support_maximum = NA_integer_,
+      nonfinite_count = NA_integer_,
+      out_of_range_count = NA_integer_,
+      partial_mass_violations = NA_integer_,
+      event_bound_violations = NA_integer_,
+      maximum_partial_mass = NA_real_,
+      maximum_probability = NA_real_,
+      audit_error = "Basic fit checks failed."
+    )
+  }
+
+  if (!"audit_error" %in% names(audit)) {
+    audit$audit_error <- NA_character_
+  }
+
+  usable <- basic_usable && isTRUE(audit$pmf_pass[[1L]])
+
+  log_row <- tibble(
+    model = model_name,
+    family = specification$family,
+    method = specification$method,
+    basic_usable = basic_usable,
+    pmf_pass = audit$pmf_pass[[1L]],
+    usable = usable,
+    log_likelihood = if (basic_usable) {
+      as.numeric(fit$model$maximum)[1L]
+    } else {
+      NA_real_
+    },
+    convergence_code = fitted_convergence_code(fit),
+    elapsed_seconds = elapsed_seconds,
+    checked_support_maximum = audit$checked_support_maximum[[1L]],
+    nonfinite_count = audit$nonfinite_count[[1L]],
+    out_of_range_count = audit$out_of_range_count[[1L]],
+    partial_mass_violations = audit$partial_mass_violations[[1L]],
+    event_bound_violations = audit$event_bound_violations[[1L]],
+    maximum_partial_mass = audit$maximum_partial_mass[[1L]],
+    maximum_probability = audit$maximum_probability[[1L]],
+    error_message = audit$audit_error[[1L]]
+  )
+
+  list(
+    model = if (usable) fit else NULL,
+    log = log_row
+  )
+}
+
+# -------------------------------------------------------------------------
+# Simulation helpers
+# -------------------------------------------------------------------------
+
+safe_uniform <- function(n) {
+  pmin(
+    pmax(runif(n), .Machine$double.eps),
+    1 - .Machine$double.eps
+  )
+}
+
+simulate_exp1_fitted_data <- function(template, eta, dgp, seed) {
+  set.seed(seed)
+
+  mu <- template$mu_true
+
+  latent <- switch(
+    dgp,
+    NB2 = r_nb2_latent(
+      length(mu),
+      mu = mu,
+      eta = eta
+    ),
+    PIG2 = r_pig2_latent(
+      length(mu),
+      mu = mu,
+      eta = eta
+    ),
+    stop("Unknown Experiment 1 fitted DGP: ", dgp)
+  )
+
+  template |>
+    mutate(
+      Total_crashes = rpois(length(mu), latent),
+      latent_truth = latent
+    )
+}
+
+simulate_exp2_fitted_data <- function(template, alpha, seed) {
+  set.seed(seed)
+
+  mu <- template$mu_true
+  y <- flexCountReg::qgp2(
+    safe_uniform(length(mu)),
+    mu = mu,
+    alpha = alpha
+  )
+
+  mix <- gp2_poisson_mix_posterior(
+    y,
+    mu = mu,
+    alpha = alpha
+  )
+
+  borel <- gp2_borel_posterior(
+    y,
+    mu = mu,
+    alpha = alpha
+  )
+
+  pars <- gp2_parameters(mu, alpha)
+  positive <- y >= 1L
+
+  p_primary <- rep(0, length(y))
+  p_primary[positive] <-
+    pars$theta[positive] /
+    (
+      pars$theta[positive] +
+        pars$xi[positive] * y[positive]
+    )
+
+  primary_events <- ifelse(
+    y == 0L,
+    0L,
+    1L + rbinom(
+      length(y),
+      size = pmax(y - 1L, 0L),
+      prob = p_primary
+    )
+  )
+
+  borel_latent_truth <-
+    primary_events / (1 - pars$xi)
+
+  template |>
+    mutate(
+      Total_crashes = as.integer(y),
+      poisson_mix_oracle_mean = mix$mean,
+      poisson_mix_oracle_variance = mix$variance,
+      borel_oracle_mean = borel$mean,
+      borel_oracle_variance = borel$variance,
+      borel_latent_truth = borel_latent_truth
+    )
+}
+
+com_lambda_vector <- function(mu, nu) {
+  flexCountReg:::find_lambda_vec_cpp(
+    as.numeric(mu),
+    rep(as.numeric(nu), length(mu))
+  )
+}
+
+com_latent_mean_vector <- function(s, rho) {
+  vapply(
+    s,
+    function(s_value) {
+      flexCountReg:::com_expect_cpp(
+        s_value,
+        rho
+      )
+    },
+    numeric(1)
+  )
+}
+
+simulate_exp3_fitted_data <- function(template, nu, seed) {
+  set.seed(seed)
+
+  mu <- template$mu_true
+
+  y <- flexCountReg::qcom(
+    safe_uniform(length(mu)),
+    mu = mu,
+    nu = nu
+  )
+
+  lambda <- com_lambda_vector(mu, nu)
+
+  # Sampling Y from the marginal followed by S | Y produces a valid joint
+  # draw from the unit-gap hierarchy.
+  s <- rgamma(
+    length(y),
+    shape = y + 1,
+    scale = lambda
+  )
+
+  latent_truth <- com_latent_mean_vector(
+    s,
+    rho = nu + 1
+  )
+
+  template |>
+    mutate(
+      Total_crashes = as.integer(y),
+      lambda_true = lambda,
+      latent_truth = latent_truth
+    )
+}
+
+# -------------------------------------------------------------------------
+# Posterior calculations from fitted models
+# -------------------------------------------------------------------------
+
+fitted_exp1_posterior <- function(object, data) {
+  family <- object$model$family
+  mu_hat <- as.numeric(predict(object, newdata = data))
+  parameter <- extract_fitted_distribution_parameter(object)$value
+  y <- as.integer(data$Total_crashes)
+
+  posterior <- switch(
+    family,
+    NB2 = nb2_posterior(
+      y,
+      mu = mu_hat,
+      eta = parameter
+    ),
+    PIG2 = pig2_posterior(
+      y,
+      mu = mu_hat,
+      eta = parameter
+    ),
+    stop("Unsupported Experiment 1 fitted family: ", family)
+  )
+
+  tibble(
+    estimate = posterior$mean,
+    posterior_variance = posterior$variance,
+    mu_hat = mu_hat,
+    fitted_parameter = parameter
+  )
+}
+
+fitted_gp2_targets <- function(object, data) {
+  mu_hat <- as.numeric(predict(object, newdata = data))
+  alpha_hat <- extract_fitted_distribution_parameter(object)$value
+  y <- as.integer(data$Total_crashes)
+
+  # Both target representations used in Experiment 2 require the fitted GP2
+  # overdispersion parameter to be nonnegative.
+  admissible <-
+    is.finite(alpha_hat) &&
+    alpha_hat >= 0 &&
+    all(1 + alpha_hat * mu_hat > 0)
+
+  if (!admissible) {
+    return(
+      list(
+        admissible = FALSE,
+        alpha_hat = alpha_hat,
+        mu_hat = mu_hat,
+        poisson_mix = rep(NA_real_, length(y)),
+        borel = rep(NA_real_, length(y))
+      )
+    )
+  }
+
+  list(
+    admissible = TRUE,
+    alpha_hat = alpha_hat,
+    mu_hat = mu_hat,
+    poisson_mix = gp2_poisson_mix_posterior(
+      y,
+      mu = mu_hat,
+      alpha = alpha_hat
+    )$mean,
+    borel = gp2_borel_posterior(
+      y,
+      mu = mu_hat,
+      alpha = alpha_hat
+    )$mean
+  )
+}
+
+com_unit_gap_posterior_vector <- function(
+    y,
+    mu,
+    nu,
+    initial_nodes = FITTED_COM_QUADRATURE_NODES,
+    maximum_nodes = FITTED_COM_QUADRATURE_MAX_NODES,
+    mean_relative_tolerance = FITTED_COM_MEAN_REL_TOL,
+    mean_absolute_tolerance = FITTED_COM_MEAN_ABS_TOL,
+    variance_relative_tolerance = FITTED_COM_VARIANCE_REL_TOL,
+    variance_absolute_tolerance = FITTED_COM_VARIANCE_ABS_TOL,
+    fallback_relative_tolerance = FITTED_COM_FALLBACK_REL_TOL,
+    fallback_absolute_tolerance = FITTED_COM_FALLBACK_ABS_TOL) {
+
+  y <- as.integer(y)
+  mu <- as.numeric(mu)
+
+  if (length(y) != length(mu)) {
+    stop("`y` and `mu` must have equal lengths.")
+  }
+
+  lambda <- com_lambda_vector(mu, nu)
+  rho <- nu + 1
+
+  integrate_one <- function(
+      y_value,
+      mu_value,
+      lambda_value,
+      observation_number) {
+
+    evaluate_quadrature <- function(nodes) {
+      quadrature <- statmod::gauss.quad.prob(
+        nodes,
+        dist = "gamma",
+        alpha = y_value + 1,
+        beta = 1
+      )
+
+      # If X ~ Gamma(y+1, scale=1), then S=lambda*X is the unit-gap posterior.
+      s <- lambda_value * quadrature$nodes
+
+      latent_mean <- com_latent_mean_vector(
+        s,
+        rho = rho
+      )
+
+      posterior_mean <- sum(
+        quadrature$weights * latent_mean
+      )
+
+      # Centered variance calculation avoids subtracting two nearly equal
+      # second-moment terms.
+      posterior_variance <- sum(
+        quadrature$weights *
+          (latent_mean - posterior_mean)^2
+      )
+
+      c(
+        mean = posterior_mean,
+        variance = posterior_variance
+      )
+    }
+
+    nodes <- as.integer(initial_nodes)
+    previous <- evaluate_quadrature(nodes)
+
+    mean_converged <- FALSE
+    variance_converged <- FALSE
+    mean_change <- Inf
+    variance_change <- Inf
+
+    repeat {
+      next_nodes <- min(
+        2L * nodes,
+        as.integer(maximum_nodes)
+      )
+
+      current <- evaluate_quadrature(next_nodes)
+
+      mean_change <- abs(
+        current[["mean"]] - previous[["mean"]]
+      )
+
+      variance_change <- abs(
+        current[["variance"]] - previous[["variance"]]
+      )
+
+      mean_tolerance <-
+        mean_absolute_tolerance +
+        mean_relative_tolerance * max(
+          abs(current[["mean"]]),
+          abs(previous[["mean"]])
+        )
+
+      variance_tolerance <-
+        variance_absolute_tolerance +
+        variance_relative_tolerance * max(
+          abs(current[["variance"]]),
+          abs(previous[["variance"]])
+        )
+
+      mean_converged <- mean_change <= mean_tolerance
+      variance_converged <- variance_change <= variance_tolerance
+
+      if (
+        (mean_converged && variance_converged) ||
+        next_nodes >= maximum_nodes
+      ) {
+        break
+      }
+
+      previous <- current
+      nodes <- next_nodes
+    }
+
+    # The fitted-layer risk and ranking analyses require the posterior mean,
+    # not the posterior variance. If Gaussian quadrature has not met the mean
+    # tolerance at the maximum node count, use adaptive one-dimensional
+    # integration only for that rare observation.
+    fallback_used <- FALSE
+    fallback_error <- NA_real_
+    fallback_message <- NA_character_
+
+    if (!mean_converged) {
+      posterior_integrand <- function(x) {
+        latent_mean <- numeric(length(x))
+        positive <- x > 0
+
+        if (any(positive)) {
+          latent_mean[positive] <- com_latent_mean_vector(
+            lambda_value * x[positive],
+            rho = rho
+          )
+        }
+
+        latent_mean * stats::dgamma(
+          x,
+          shape = y_value + 1,
+          rate = 1
+        )
+      }
+
+      fallback <- tryCatch(
+        stats::integrate(
+          f = posterior_integrand,
+          lower = 0,
+          upper = Inf,
+          rel.tol = fallback_relative_tolerance,
+          abs.tol = fallback_absolute_tolerance,
+          subdivisions = 2000L,
+          stop.on.error = FALSE
+        ),
+        error = function(e) NULL
+      )
+
+      if (!is.null(fallback)) {
+        fallback_used <- TRUE
+        fallback_message <- fallback$message
+
+        if (
+          is.finite(fallback$value) &&
+          is.finite(fallback$abs.error)
+        ) {
+          current[["mean"]] <- fallback$value
+          fallback_error <- fallback$abs.error
+
+          mean_converged <-
+            fallback$abs.error <=
+            fallback_absolute_tolerance +
+            fallback_relative_tolerance * abs(fallback$value)
+        }
+      }
+    }
+
+    tibble(
+      validation_row = observation_number,
+      observed_count = y_value,
+      fitted_mu = mu_value,
+      posterior_mean = unname(current[["mean"]]),
+      posterior_variance = max(
+        0,
+        unname(current[["variance"]])
+      ),
+      quadrature_nodes = next_nodes,
+      quadrature_mean_converged = mean_converged,
+      quadrature_variance_converged = variance_converged,
+      quadrature_joint_converged =
+        mean_converged && variance_converged,
+      quadrature_mean_change = mean_change,
+      quadrature_variance_change = variance_change,
+      quadrature_fallback_used = fallback_used,
+      quadrature_fallback_error = fallback_error,
+      quadrature_fallback_message = fallback_message
+    )
+  }
+
+  result <- purrr::pmap_dfr(
+    list(
+      y,
+      mu,
+      lambda,
+      seq_along(y)
+    ),
+    integrate_one
+  )
+
+  result |>
+    mutate(
+      lambda = lambda,
+      .after = posterior_variance
+    )
+}
+
+com_variance_from_mean_parameterization <- function(
+    mu,
+    nu,
+    step = FITTED_COM_VARIANCE_STEP) {
+
+  lambda <- com_lambda_vector(mu, nu)
+
+  upper_lambda <- lambda * exp(step)
+  lower_lambda <- lambda * exp(-step)
+
+  upper_mean <- vapply(
+    upper_lambda,
+    function(value) {
+      flexCountReg:::com_expect_cpp(value, nu)
+    },
+    numeric(1)
+  )
+
+  lower_mean <- vapply(
+    lower_lambda,
+    function(value) {
+      flexCountReg:::com_expect_cpp(value, nu)
+    },
+    numeric(1)
+  )
+
+  # d E(Y) / d log(lambda) = Var(Y) for the COM-Poisson exponential family.
+  variance <-
+    (upper_mean - lower_mean) /
+    (2 * step)
+
+  pmax(variance, .Machine$double.eps)
+}
+
+fitted_com_estimators <- function(object, data) {
+  mu_hat <- as.numeric(predict(object, newdata = data))
+  nu_hat <- extract_fitted_distribution_parameter(object)$value
+  y <- as.integer(data$Total_crashes)
+
+  posterior <- com_unit_gap_posterior_vector(
+    y = y,
+    mu = mu_hat,
+    nu = nu_hat
+  )
+
+  marginal_variance <-
+    com_variance_from_mean_parameterization(
+      mu = mu_hat,
+      nu = nu_hat
+    )
+
+  mechanical_weight <- mu_hat / marginal_variance
+
+  mechanical <-
+    mechanical_weight * mu_hat +
+    (1 - mechanical_weight) * y
+
+  tibble(
+    validation_row = posterior$validation_row,
+    observed_count = posterior$observed_count,
+    exact = posterior$posterior_mean,
+    exact_variance = posterior$posterior_variance,
+    exact_quadrature_nodes = posterior$quadrature_nodes,
+    exact_quadrature_mean_converged =
+      posterior$quadrature_mean_converged,
+    exact_quadrature_variance_converged =
+      posterior$quadrature_variance_converged,
+    exact_quadrature_joint_converged =
+      posterior$quadrature_joint_converged,
+    exact_quadrature_mean_change =
+      posterior$quadrature_mean_change,
+    exact_quadrature_variance_change =
+      posterior$quadrature_variance_change,
+    exact_quadrature_fallback_used =
+      posterior$quadrature_fallback_used,
+    exact_quadrature_fallback_error =
+      posterior$quadrature_fallback_error,
+    exact_quadrature_fallback_message =
+      posterior$quadrature_fallback_message,
+    mechanical = mechanical,
+    mechanical_clipped = pmax(0, mechanical),
+    mechanical_weight = mechanical_weight,
+    marginal_variance = marginal_variance,
+    mu_hat = mu_hat,
+    nu_hat = nu_hat
+  )
+}
+
+# -------------------------------------------------------------------------
+# Risk, ranking, and parameter-recovery summaries for one replication
+# -------------------------------------------------------------------------
+
+summarise_direct_risk <- function(
+    data,
+    estimates,
+    truth,
+    experiment,
+    scenario,
+    replication) {
+
+  purrr::imap_dfr(
+    estimates,
+    function(estimate, estimator_name) {
+      error <- estimate - truth
+
+      mse <- mean(error^2)
+
+      tibble(
+        experiment = experiment,
+        scenario = scenario,
+        replication = replication,
+        estimator = estimator_name,
+        bias = mean(error),
+        MAE = mean(abs(error)),
+        MSE = mse,
+        RMSE = sqrt(mse),
+        # Common field used to combine realized-latent risk (Experiments 1/3)
+        # with conditional Bayes risk (Experiment 2).
+        risk_value = mse
+      )
+    }
+  )
+}
+
+summarise_conditional_bayes_risk <- function(
+    oracle_mean,
+    oracle_variance,
+    estimates,
+    experiment,
+    scenario,
+    replication,
+    target) {
+
+  purrr::imap_dfr(
+    estimates,
+    function(estimate, estimator_name) {
+      risk <- mean(
+        oracle_variance +
+          (estimate - oracle_mean)^2
+      )
+
+      tibble(
+        experiment = experiment,
+        scenario = scenario,
+        replication = replication,
+        target = target,
+        estimator = estimator_name,
+        risk = risk,
+        # Same analysis field used by the realized-latent risk rows.
+        risk_value = risk
+      )
+    }
+  )
+}
+
+summarise_ranking_against_truth <- function(
+    data,
+    estimates,
+    truth,
+    experiment,
+    scenario,
+    replication,
+    reference_label = "latent truth") {
+
+  segment_year <- purrr::imap_dfr(
+    estimates,
+    function(estimate, estimator_name) {
+      base <- tibble(
+        experiment = experiment,
+        scenario = scenario,
+        replication = replication,
+        estimator = estimator_name,
+        reference = reference_label,
+        scope = "segment-year",
+        spearman = safe_spearman(estimate, truth),
+        top10_recall = top_recall_truth(
+          estimate,
+          truth,
+          k = FIXED_TOP_K
+        )
+      )
+
+      proportions <- purrr::map_dfr(
+        SCREENING_PROPORTIONS,
+        function(p) {
+          tibble(
+            screening_proportion = p,
+            recall = top_recall_truth(
+              estimate,
+              truth,
+              proportion = p
+            )
+          )
+        }
+      )
+
+      tidyr::crossing(
+        base,
+        proportions
+      )
+    }
+  )
+
+  location_frame <- tibble(
+    ID = data$ID,
+    truth = truth
+  )
+
+  for (estimator_name in names(estimates)) {
+    location_frame[[estimator_name]] <- estimates[[estimator_name]]
+  }
+
+  location_frame <- location_frame |>
+    filter(ID %in% complete_validation_ids) |>
+    group_by(ID) |>
+    summarise(
+      truth = sum(truth),
+      across(all_of(names(estimates)), sum),
+      .groups = "drop"
+    )
+
+  location <- purrr::imap_dfr(
+    estimates,
+    function(estimate_unused, estimator_name) {
+      estimate <- location_frame[[estimator_name]]
+      truth_location <- location_frame$truth
+
+      base <- tibble(
+        experiment = experiment,
+        scenario = scenario,
+        replication = replication,
+        estimator = estimator_name,
+        reference = reference_label,
+        scope = "complete-window location",
+        spearman = safe_spearman(
+          estimate,
+          truth_location
+        ),
+        top10_recall = top_recall_truth(
+          estimate,
+          truth_location,
+          k = FIXED_TOP_K
+        )
+      )
+
+      proportions <- purrr::map_dfr(
+        SCREENING_PROPORTIONS,
+        function(p) {
+          tibble(
+            screening_proportion = p,
+            recall = top_recall_truth(
+              estimate,
+              truth_location,
+              proportion = p
+            )
+          )
+        }
+      )
+
+      tidyr::crossing(
+        base,
+        proportions
+      )
+    }
+  )
+
+  bind_rows(segment_year, location)
+}
+
+summarise_pairwise_ranking <- function(
+    data,
+    score_a,
+    score_b,
+    label_a,
+    label_b,
+    experiment,
+    scenario,
+    replication) {
+
+  one_scope <- function(a, b, scope) {
+    base <- tibble(
+      experiment = experiment,
+      scenario = scenario,
+      replication = replication,
+      estimator_a = label_a,
+      estimator_b = label_b,
+      scope = scope,
+      spearman = safe_spearman(a, b),
+      top10_overlap = top_overlap(
+        a,
+        b,
+        k = FIXED_TOP_K
+      )
+    )
+
+    proportions <- purrr::map_dfr(
+      SCREENING_PROPORTIONS,
+      function(p) {
+        tibble(
+          screening_proportion = p,
+          overlap = top_overlap(
+            a,
+            b,
+            proportion = p
+          )
+        )
+      }
+    )
+
+    tidyr::crossing(base, proportions)
+  }
+
+  segment_year <- one_scope(
+    score_a,
+    score_b,
+    "segment-year"
+  )
+
+  location <- tibble(
+    ID = data$ID,
+    a = score_a,
+    b = score_b
+  ) |>
+    filter(ID %in% complete_validation_ids) |>
+    group_by(ID) |>
+    summarise(
+      a = sum(a),
+      b = sum(b),
+      .groups = "drop"
+    )
+
+  bind_rows(
+    segment_year,
+    one_scope(
+      location$a,
+      location$b,
+      "complete-window location"
+    )
+  )
+}
+
+extract_parameter_rows <- function(
+    object,
+    experiment,
+    scenario,
+    replication,
+    fitted_model,
+    true_distribution_parameter = NA_real_,
+    correct_family = TRUE) {
+
+  beta_hat <- extract_fitted_beta(object)
+
+  beta_rows <- tibble(
+    experiment = experiment,
+    scenario = scenario,
+    replication = replication,
+    fitted_model = fitted_model,
+    correct_family = correct_family,
+    parameter_type = "mean model",
+    parameter = names(true_beta),
+    truth = as.numeric(true_beta),
+    estimate = as.numeric(beta_hat)
+  )
+
+  distribution <- extract_fitted_distribution_parameter(object)
+
+  distribution_row <- tibble(
+    experiment = experiment,
+    scenario = scenario,
+    replication = replication,
+    fitted_model = fitted_model,
+    correct_family = correct_family,
+    parameter_type = "distribution",
+    parameter = distribution$name,
+    truth = true_distribution_parameter,
+    estimate = distribution$value
+  )
+
+  bind_rows(beta_rows, distribution_row) |>
+    mutate(
+      error = estimate - truth
+    )
+}
+```
+
+```{r fitted-layer-scenarios, eval=RUN_FITTED_LAYER}
+fitted_scenarios <- bind_rows(
+  tidyr::crossing(
+    experiment = "Experiment 1",
+    dgp = c("NB2", "PIG2"),
+    eta = c(0.25, 1.00)
+  ) |>
+    transmute(
+      experiment,
+      dgp,
+      parameter_name = "eta",
+      parameter_value = eta,
+      scenario = paste0(dgp, " truth; eta=", sprintf("%.2f", eta))
+    ),
+  tibble(
+    experiment = "Experiment 2",
+    dgp = "GP2",
+    parameter_name = "alpha",
+    parameter_value = c(0.08, 0.30),
+    scenario = paste0(
+      "GP2 marginal; alpha=",
+      sprintf("%.2f", c(0.08, 0.30))
+    )
+  ),
+  tibble(
+    experiment = "Experiment 3",
+    dgp = "COM",
+    parameter_name = "nu",
+    parameter_value = c(1.50, 2.00),
+    scenario = paste0(
+      "COM unit-gap; nu=",
+      sprintf("%.2f", c(1.50, 2.00))
+    )
+  )
+) |>
+  mutate(
+    scenario_id = row_number(),
+    .before = 1
+  )
+
+fitted_job_grid <- tidyr::crossing(
+  fitted_scenarios,
+  replication = seq_len(N_FITTED_REPLICATIONS)
+) |>
+  mutate(
+    job_id = row_number(),
+    seed = SEED_FITTED + 100000L * scenario_id + replication
+  )
+
+knitr::kable(
+  fitted_scenarios,
+  caption = "Scenarios in the optional fitted-model robustness layer."
+)
+```
+
+```{r fitted-layer-runner, eval=RUN_FITTED_LAYER}
+run_fitted_layer_job <- function(
+    scenario_id,
+    experiment,
+    dgp,
+    parameter_name,
+    parameter_value,
+    scenario,
+    replication,
+    job_id,
+    seed,
+    force_rerun = FITTED_FORCE_RERUN) {
+
+  cache_file <- file.path(
+    FITTED_CACHE_DIR,
+    sprintf(
+      "scenario_%02d_rep_%04d.rds",
+      scenario_id,
+      replication
+    )
+  )
+
+  if (file.exists(cache_file) && !isTRUE(force_rerun)) {
+    return(readRDS(cache_file))
+  }
+
+  train_seed <- seed + 1L
+  validation_seed <- seed + 2L
+
+  # -----------------------------------------------------------------------
+  # Generate independent training and validation outcomes.
+  # -----------------------------------------------------------------------
+
+  if (experiment == "Experiment 1") {
+    training_data <- simulate_exp1_fitted_data(
+      fitted_training_template,
+      eta = parameter_value,
+      dgp = dgp,
+      seed = train_seed
+    )
+
+    validation_data <- simulate_exp1_fitted_data(
+      fitted_validation_template,
+      eta = parameter_value,
+      dgp = dgp,
+      seed = validation_seed
+    )
+
+    models_to_fit <- c("NB2", "PIG2")
+  } else if (experiment == "Experiment 2") {
+    training_data <- simulate_exp2_fitted_data(
+      fitted_training_template,
+      alpha = parameter_value,
+      seed = train_seed
+    )
+
+    validation_data <- simulate_exp2_fitted_data(
+      fitted_validation_template,
+      alpha = parameter_value,
+      seed = validation_seed
+    )
+
+    models_to_fit <- "GP2"
+  } else if (experiment == "Experiment 3") {
+    training_data <- simulate_exp3_fitted_data(
+      fitted_training_template,
+      nu = parameter_value,
+      seed = train_seed
+    )
+
+    validation_data <- simulate_exp3_fitted_data(
+      fitted_validation_template,
+      nu = parameter_value,
+      seed = validation_seed
+    )
+
+    models_to_fit <- "COM"
+  } else {
+    stop("Unknown fitted-layer experiment: ", experiment)
+  }
+
+  # -----------------------------------------------------------------------
+  # Estimate the population model(s).
+  # -----------------------------------------------------------------------
+
+  fit_results <- setNames(
+    lapply(
+      models_to_fit,
+      function(model_name) {
+        fit_fitted_layer_model(
+          model_name = model_name,
+          data = training_data
+        )
+      }
+    ),
+    models_to_fit
+  )
+
+  fit_log <- purrr::imap_dfr(
+    fit_results,
+    function(result, model_name) {
+      result$log |>
+        mutate(
+          scenario_id = scenario_id,
+          experiment = experiment,
+          scenario = scenario,
+          dgp = dgp,
+          true_parameter_name = parameter_name,
+          true_parameter_value = parameter_value,
+          replication = replication,
+          .before = 1
+        )
+    }
+  )
+
+  usable_models <- purrr::map(
+    fit_results,
+    "model"
+  ) |>
+    purrr::compact()
+
+  parameter_rows <- tibble()
+  risk_rows <- tibble()
+  ranking_rows <- tibble()
+  pairwise_rows <- tibble()
+  structural_rows <- tibble()
+  quadrature_rows <- tibble()
+
+  for (model_name in names(usable_models)) {
+    correct_family <-
+      (experiment == "Experiment 1" && model_name == dgp) ||
+      (experiment == "Experiment 2" && model_name == "GP2") ||
+      (experiment == "Experiment 3" && model_name == "COM")
+
+    parameter_rows <- bind_rows(
+      parameter_rows,
+      extract_parameter_rows(
+        object = usable_models[[model_name]],
+        experiment = experiment,
+        scenario = scenario,
+        replication = replication,
+        fitted_model = model_name,
+        true_distribution_parameter = if (correct_family) {
+          parameter_value
+        } else {
+          NA_real_
+        },
+        correct_family = correct_family
+      )
+    )
+  }
+
+  # -----------------------------------------------------------------------
+  # Experiment 1: finite-sample fitted NB2 versus PIG2.
+  # -----------------------------------------------------------------------
+
+  if (experiment == "Experiment 1") {
+    oracle <- if (dgp == "NB2") {
+      nb2_posterior(
+        validation_data$Total_crashes,
+        mu = validation_data$mu_true,
+        eta = parameter_value
+      )$mean
+    } else {
+      pig2_posterior(
+        validation_data$Total_crashes,
+        mu = validation_data$mu_true,
+        eta = parameter_value
+      )$mean
+    }
+
+    estimates <- list(
+      oracle_correct = oracle
+    )
+
+    if ("NB2" %in% names(usable_models)) {
+      estimates$NB2_fitted <- fitted_exp1_posterior(
+        usable_models$NB2,
+        validation_data
+      )$estimate
+    }
+
+    if ("PIG2" %in% names(usable_models)) {
+      estimates$PIG2_fitted <- fitted_exp1_posterior(
+        usable_models$PIG2,
+        validation_data
+      )$estimate
+    }
+
+    risk_rows <- summarise_direct_risk(
+      data = validation_data,
+      estimates = estimates,
+      truth = validation_data$latent_truth,
+      experiment = experiment,
+      scenario = scenario,
+      replication = replication
+    )
+
+    oracle_mse <- risk_rows |>
+      filter(estimator == "oracle_correct") |>
+      pull(MSE)
+
+    risk_rows <- risk_rows |>
+      mutate(
+        oracle_risk = oracle_mse,
+        risk_ratio_vs_oracle = MSE / oracle_mse,
+        target = "latent Poisson rate"
+      )
+
+    ranking_rows <- summarise_ranking_against_truth(
+      data = validation_data,
+      estimates = estimates,
+      truth = validation_data$latent_truth,
+      experiment = experiment,
+      scenario = scenario,
+      replication = replication,
+      reference_label = "simulated latent Poisson rate"
+    )
+
+    if (all(c("NB2_fitted", "PIG2_fitted") %in% names(estimates))) {
+      pairwise_rows <- summarise_pairwise_ranking(
+        data = validation_data,
+        score_a = estimates$NB2_fitted,
+        score_b = estimates$PIG2_fitted,
+        label_a = "NB2_fitted",
+        label_b = "PIG2_fitted",
+        experiment = experiment,
+        scenario = scenario,
+        replication = replication
+      )
+    }
+  }
+
+  # -----------------------------------------------------------------------
+  # Experiment 2: same fitted GP2 marginal, different targets.
+  # -----------------------------------------------------------------------
+
+  if (experiment == "Experiment 2" && "GP2" %in% names(usable_models)) {
+    fitted_targets <- fitted_gp2_targets(
+      usable_models$GP2,
+      validation_data
+    )
+
+    structural_rows <- tibble(
+      experiment = experiment,
+      scenario = scenario,
+      replication = replication,
+      fitted_model = "GP2",
+      fitted_parameter = fitted_targets$alpha_hat,
+      target_representation_admissible = fitted_targets$admissible
+    )
+
+    if (fitted_targets$admissible) {
+      # Conditional Bayes risk avoids the need to simulate the unnamed
+      # positive GP2 mixing distribution.
+      poisson_mix_risk <- summarise_conditional_bayes_risk(
+        oracle_mean = validation_data$poisson_mix_oracle_mean,
+        oracle_variance = validation_data$poisson_mix_oracle_variance,
+        estimates = list(
+          oracle_poisson_mix = validation_data$poisson_mix_oracle_mean,
+          fitted_poisson_mix = fitted_targets$poisson_mix,
+          fitted_borel = fitted_targets$borel
+        ),
+        experiment = experiment,
+        scenario = scenario,
+        replication = replication,
+        target = "positive Poisson-mixture rate"
+      )
+
+      borel_risk <- summarise_conditional_bayes_risk(
+        oracle_mean = validation_data$borel_oracle_mean,
+        oracle_variance = validation_data$borel_oracle_variance,
+        estimates = list(
+          oracle_borel = validation_data$borel_oracle_mean,
+          fitted_borel = fitted_targets$borel,
+          fitted_poisson_mix = fitted_targets$poisson_mix
+        ),
+        experiment = experiment,
+        scenario = scenario,
+        replication = replication,
+        target = "Borel-cluster expected frequency"
+      )
+
+      risk_rows <- bind_rows(
+        poisson_mix_risk,
+        borel_risk
+      ) |>
+        group_by(target) |>
+        mutate(
+          oracle_risk = min(risk),
+          risk_ratio_vs_oracle = risk / oracle_risk
+        ) |>
+        ungroup()
+
+      ranking_rows <- bind_rows(
+        summarise_ranking_against_truth(
+          data = validation_data,
+          estimates = list(
+            fitted_poisson_mix = fitted_targets$poisson_mix
+          ),
+          truth = validation_data$poisson_mix_oracle_mean,
+          experiment = experiment,
+          scenario = scenario,
+          replication = replication,
+          reference_label = "oracle Poisson-mixture posterior mean"
+        ),
+        summarise_ranking_against_truth(
+          data = validation_data,
+          estimates = list(
+            fitted_borel = fitted_targets$borel
+          ),
+          truth = validation_data$borel_oracle_mean,
+          experiment = experiment,
+          scenario = scenario,
+          replication = replication,
+          reference_label = "oracle Borel posterior mean"
+        ),
+        summarise_ranking_against_truth(
+          data = validation_data,
+          estimates = list(
+            fitted_borel = fitted_targets$borel
+          ),
+          truth = validation_data$borel_latent_truth,
+          experiment = experiment,
+          scenario = scenario,
+          replication = replication,
+          reference_label = "simulated Borel latent target"
+        )
+      )
+
+      pairwise_rows <- summarise_pairwise_ranking(
+        data = validation_data,
+        score_a = fitted_targets$poisson_mix,
+        score_b = fitted_targets$borel,
+        label_a = "fitted_poisson_mix",
+        label_b = "fitted_borel",
+        experiment = experiment,
+        scenario = scenario,
+        replication = replication
+      )
+    }
+  }
+
+  # -----------------------------------------------------------------------
+  # Experiment 3: fitted COM unit-gap posterior under underdispersion.
+  # -----------------------------------------------------------------------
+
+  if (experiment == "Experiment 3" && "COM" %in% names(usable_models)) {
+    fitted_com <- fitted_com_estimators(
+      usable_models$COM,
+      validation_data
+    )
+
+    oracle_com <- com_unit_gap_posterior_vector(
+      y = validation_data$Total_crashes,
+      mu = validation_data$mu_true,
+      nu = parameter_value
+    )
+
+    estimates <- list(
+      oracle_exact = oracle_com$posterior_mean,
+      fitted_exact = fitted_com$exact,
+      fitted_mechanical = fitted_com$mechanical,
+      fitted_mechanical_clipped = fitted_com$mechanical_clipped
+    )
+
+    risk_rows <- summarise_direct_risk(
+      data = validation_data,
+      estimates = estimates,
+      truth = validation_data$latent_truth,
+      experiment = experiment,
+      scenario = scenario,
+      replication = replication
+    )
+
+    oracle_mse <- risk_rows |>
+      filter(estimator == "oracle_exact") |>
+      pull(MSE)
+
+    risk_rows <- risk_rows |>
+      mutate(
+        oracle_risk = oracle_mse,
+        risk_ratio_vs_oracle = MSE / oracle_mse,
+        target = "unit-gap latent expected frequency"
+      )
+
+    ranking_rows <- summarise_ranking_against_truth(
+      data = validation_data,
+      estimates = estimates,
+      truth = validation_data$latent_truth,
+      experiment = experiment,
+      scenario = scenario,
+      replication = replication,
+      reference_label = "simulated unit-gap latent target"
+    )
+
+    pairwise_rows <- summarise_pairwise_ranking(
+      data = validation_data,
+      score_a = fitted_com$exact,
+      score_b = fitted_com$mechanical,
+      label_a = "fitted_exact",
+      label_b = "fitted_mechanical",
+      experiment = experiment,
+      scenario = scenario,
+      replication = replication
+    )
+
+    structural_rows <- tibble(
+      experiment = experiment,
+      scenario = scenario,
+      replication = replication,
+      fitted_model = "COM",
+      fitted_parameter = unique(fitted_com$nu_hat)[1L],
+      target_representation_admissible = TRUE,
+      fitted_underdispersed = unique(fitted_com$nu_hat)[1L] > 1,
+      mean_variance_to_mean = mean(
+        fitted_com$marginal_variance /
+          fitted_com$mu_hat
+      ),
+      mean_mechanical_weight = mean(
+        fitted_com$mechanical_weight
+      ),
+      fraction_mechanical_weight_above_one = mean(
+        fitted_com$mechanical_weight > 1
+      ),
+      fraction_mechanical_negative = mean(
+        fitted_com$mechanical < 0
+      ),
+      fraction_quadrature_mean_converged = mean(
+        fitted_com$exact_quadrature_mean_converged
+      ),
+      fraction_quadrature_variance_converged = mean(
+        fitted_com$exact_quadrature_variance_converged
+      ),
+      fraction_quadrature_joint_converged = mean(
+        fitted_com$exact_quadrature_joint_converged
+      ),
+      fraction_quadrature_fallback_used = mean(
+        fitted_com$exact_quadrature_fallback_used
+      ),
+      maximum_quadrature_nodes = max(
+        fitted_com$exact_quadrature_nodes
+      ),
+      maximum_quadrature_mean_change = max(
+        fitted_com$exact_quadrature_mean_change
+      ),
+      maximum_quadrature_variance_change = max(
+        fitted_com$exact_quadrature_variance_change
+      ),
+      maximum_quadrature_fallback_error = {
+        values <- fitted_com$exact_quadrature_fallback_error[
+          is.finite(fitted_com$exact_quadrature_fallback_error)
+        ]
+        if (length(values) == 0L) NA_real_ else max(values)
+      }
+    )
+
+    # Persist observation-level diagnostics so difficult posterior integrals can
+    # be inspected after the parallel job has returned. `fitted_com` itself is
+    # local to this function and is intentionally not referenced globally.
+    quadrature_rows <- fitted_com |>
+      transmute(
+        experiment = experiment,
+        scenario = scenario,
+        replication = replication,
+        validation_row = validation_row,
+        observed_count = observed_count,
+        fitted_mu = mu_hat,
+        fitted_nu = nu_hat,
+        posterior_mean = exact,
+        quadrature_nodes = exact_quadrature_nodes,
+        quadrature_mean_converged =
+          exact_quadrature_mean_converged,
+        quadrature_variance_converged =
+          exact_quadrature_variance_converged,
+        quadrature_joint_converged =
+          exact_quadrature_joint_converged,
+        quadrature_mean_change =
+          exact_quadrature_mean_change,
+        quadrature_variance_change =
+          exact_quadrature_variance_change,
+        quadrature_fallback_used =
+          exact_quadrature_fallback_used,
+        quadrature_fallback_error =
+          exact_quadrature_fallback_error,
+        quadrature_fallback_message =
+          exact_quadrature_fallback_message
+      )
+  }
+
+  output <- list(
+    fit_log = fit_log,
+    parameters = parameter_rows,
+    risk = risk_rows,
+    ranking = ranking_rows,
+    pairwise = pairwise_rows,
+    structural = structural_rows,
+    quadrature = quadrature_rows
+  )
+
+  saveRDS(output, cache_file)
+  output
+}
+```
+
+```{r fitted-layer-run, eval=RUN_FITTED_LAYER}
+fitted_layer_results <- furrr::future_pmap(
+  fitted_job_grid,
+  run_fitted_layer_job,
+  .options = furrr::furrr_options(
+    seed = TRUE,
+    packages = c(
+      "flexCountReg",
+      "statmod",
+      "dplyr",
+      "tidyr",
+      "tibble",
+      "purrr"
+    )
+  )
+)
+
+fitted_fit_log <- purrr::map_dfr(
+  fitted_layer_results,
+  "fit_log"
+)
+
+fitted_parameter_results <- purrr::map_dfr(
+  fitted_layer_results,
+  "parameters"
+)
+
+fitted_risk_results <- purrr::map_dfr(
+  fitted_layer_results,
+  "risk"
+)
+
+fitted_ranking_results <- purrr::map_dfr(
+  fitted_layer_results,
+  "ranking"
+)
+
+fitted_pairwise_results <- purrr::map_dfr(
+  fitted_layer_results,
+  "pairwise"
+)
+
+fitted_structural_results <- purrr::map_dfr(
+  fitted_layer_results,
+  "structural"
+)
+
+fitted_quadrature_results <- purrr::map_dfr(
+  fitted_layer_results,
+  "quadrature"
+)
+
+readr::write_csv(
+  fitted_fit_log,
+  file.path(TABLE_DIR, "fitted_layer_fit_log.csv")
+)
+
+readr::write_csv(
+  fitted_parameter_results,
+  file.path(DATA_DIR, "fitted_layer_parameter_estimates.csv")
+)
+
+readr::write_csv(
+  fitted_risk_results,
+  file.path(DATA_DIR, "fitted_layer_risk_results.csv")
+)
+
+readr::write_csv(
+  fitted_ranking_results,
+  file.path(DATA_DIR, "fitted_layer_ranking_results.csv")
+)
+
+readr::write_csv(
+  fitted_pairwise_results,
+  file.path(DATA_DIR, "fitted_layer_pairwise_ranking_results.csv")
+)
+
+readr::write_csv(
+  fitted_structural_results,
+  file.path(DATA_DIR, "fitted_layer_structural_diagnostics.csv")
+)
+
+readr::write_csv(
+  fitted_quadrature_results,
+  file.path(DATA_DIR, "fitted_layer_com_quadrature_diagnostics.csv")
+)
+```
+
+```{r fitted-layer-validation, eval=RUN_FITTED_LAYER}
+# -------------------------------------------------------------------------
+# Prespecified validity checks. These do not require every optimization to
+# succeed, but every fit retained for posterior evaluation must pass both the
+# basic optimizer checks and the PMF coherence audit.
+# -------------------------------------------------------------------------
+
+retained_fits <- fitted_fit_log |>
+  filter(usable)
+
+stopifnot(
+  nrow(retained_fits) > 0L,
+  all(retained_fits$basic_usable),
+  all(retained_fits$pmf_pass),
+  all(retained_fits$nonfinite_count == 0L),
+  all(retained_fits$out_of_range_count == 0L),
+  all(retained_fits$partial_mass_violations == 0L),
+  all(retained_fits$event_bound_violations == 0L),
+  all(
+    retained_fits$maximum_partial_mass <=
+      1 + FITTED_PMF_AUDIT_TOLERANCE
+  )
+)
+
+fitted_convergence_summary <- fitted_fit_log |>
+  group_by(
+    experiment,
+    scenario,
+    model,
+    family,
+    method
+  ) |>
+  summarise(
+    attempted = n(),
+    basic_usable_count = sum(basic_usable),
+    pmf_pass_count = sum(pmf_pass),
+    usable_count = sum(usable),
+    usable_rate = usable_count / attempted,
+
+    median_elapsed_seconds = median(
+      elapsed_seconds,
+      na.rm = TRUE
+    ),
+
+    maximum_partial_mass = {
+      values <- maximum_partial_mass[
+        is.finite(maximum_partial_mass)
+      ]
+
+      if (length(values) == 0L) {
+        NA_real_
+      } else {
+        max(values)
+      }
+    },
+
+    .groups = "drop"
+  )
+
+# Parameter recovery is summarized only where the fitted family is the true
+# family. Wrong-family Experiment 1 fits are retained for posterior-risk
+# comparisons but are not described as parameter-recovery estimates.
+fitted_parameter_recovery <- fitted_parameter_results |>
+  filter(
+    correct_family,
+    is.finite(truth),
+    is.finite(estimate)
+  ) |>
+  group_by(
+    experiment,
+    scenario,
+    fitted_model,
+    parameter_type,
+    parameter
+  ) |>
+  summarise(
+    replications = n(),
+    mean_estimate = mean(estimate),
+    bias = mean(error),
+    empirical_sd = sd(estimate),
+    RMSE = sqrt(mean(error^2)),
+    MCSE_bias = sd(error) / sqrt(n()),
+    .groups = "drop"
+  )
+
+# Helper Function
+paired_ratio_mcse <- function(
+    estimator_risk,
+    oracle_risk) {
+
+  keep <-
+    is.finite(estimator_risk) &
+    is.finite(oracle_risk)
+
+  x <- estimator_risk[keep]
+  y <- oracle_risk[keep]
+
+  if (length(x) < 2L) {
+    return(NA_real_)
+  }
+
+  mean_x <- mean(x)
+  mean_y <- mean(y)
+
+  if (
+    !is.finite(mean_y) ||
+    mean_y <= 0
+  ) {
+    return(NA_real_)
+  }
+
+  ratio <- mean_x / mean_y
+
+  # Delta-method influence contribution for the paired ratio
+  # of Monte Carlo means.
+  influence <-
+    (x - ratio * y) / mean_y
+
+  sd(influence) / sqrt(length(influence))
+}
+
+# Risk summaries.
+#
+# Experiment 1 and Experiment 3 use realized latent truth.
+# Experiment 2 uses exact conditional Bayes risk under each true target.
+#
+# The primary relative-risk measure is the ratio of mean risks:
+#
+#     E_hat[R(estimator)] / E_hat[R(oracle)]
+#
+# rather than the mean of replication-specific risk ratios. The latter is
+# retained as a supplementary Monte Carlo diagnostic because it can be unstable
+# in replications where the realized oracle risk is unusually small.
+#
+# Paired excess risk is also reported because estimator and oracle risks are
+# evaluated within the same replication.
+
+fitted_risk_summary <- fitted_risk_results |>
+  mutate(
+    excess_risk_vs_oracle =
+      risk_value - oracle_risk
+  ) |>
+  group_by(
+    experiment,
+    scenario,
+    target,
+    estimator
+  ) |>
+  summarise(
+    replications = sum(
+      is.finite(risk_value) &
+        is.finite(oracle_risk)
+    ),
+
+    mean_risk = mean(
+      risk_value,
+      na.rm = TRUE
+    ),
+
+    mean_oracle_risk = mean(
+      oracle_risk,
+      na.rm = TRUE
+    ),
+
+    # Primary relative-risk estimand.
+    ratio_of_mean_risks_vs_oracle =
+      mean(
+        risk_value,
+        na.rm = TRUE
+      ) /
+      mean(
+        oracle_risk,
+        na.rm = TRUE
+      ),
+    MCSE_ratio_of_mean_risks_vs_oracle =
+      paired_ratio_mcse(
+        risk_value,
+        oracle_risk
+      ),
+
+    # Paired absolute difference in risk.
+    mean_excess_risk_vs_oracle = mean(
+      excess_risk_vs_oracle,
+      na.rm = TRUE
+    ),
+
+    MCSE_excess_risk_vs_oracle = sd(
+      excess_risk_vs_oracle,
+      na.rm = TRUE
+    ) /
+      sqrt(
+        sum(
+          is.finite(
+            excess_risk_vs_oracle
+          )
+        )
+      ),
+
+    # Supplementary diagnostic:
+    # mean of replication-specific ratios.
+    mean_replication_risk_ratio_vs_oracle = mean(
+      risk_ratio_vs_oracle,
+      na.rm = TRUE
+    ),
+
+    MCSE_replication_risk_ratio_vs_oracle = sd(
+      risk_ratio_vs_oracle,
+      na.rm = TRUE
+    ) /
+      sqrt(
+        sum(
+          is.finite(
+            risk_ratio_vs_oracle
+          )
+        )
+      ),
+
+    lower_025_replication_risk_ratio = quantile(
+      risk_ratio_vs_oracle,
+      0.025,
+      na.rm = TRUE,
+      names = FALSE
+    ),
+
+    upper_975_replication_risk_ratio = quantile(
+      risk_ratio_vs_oracle,
+      0.975,
+      na.rm = TRUE,
+      names = FALSE
+    ),
+
+    .groups = "drop"
+  )
+
+fitted_ranking_summary <- fitted_ranking_results |>
+  group_by(
+    experiment,
+    scenario,
+    estimator,
+    reference,
+    scope,
+    screening_proportion
+  ) |>
+  summarise(
+    replications = n(),
+    mean_spearman = mean(spearman, na.rm = TRUE),
+    MCSE_spearman = sd(spearman, na.rm = TRUE) /
+      sqrt(sum(is.finite(spearman))),
+    mean_recall = mean(recall, na.rm = TRUE),
+    MCSE_recall = sd(recall, na.rm = TRUE) /
+      sqrt(sum(is.finite(recall))),
+    mean_top10_recall = mean(top10_recall, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+fitted_pairwise_summary <- fitted_pairwise_results |>
+  group_by(
+    experiment,
+    scenario,
+    estimator_a,
+    estimator_b,
+    scope,
+    screening_proportion
+  ) |>
+  summarise(
+    replications = n(),
+    mean_spearman = mean(spearman, na.rm = TRUE),
+    mean_overlap = mean(overlap, na.rm = TRUE),
+    MCSE_overlap = sd(overlap, na.rm = TRUE) /
+      sqrt(sum(is.finite(overlap))),
+    mean_top10_overlap = mean(top10_overlap, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+readr::write_csv(
+  fitted_convergence_summary,
+  file.path(TABLE_DIR, "fitted_layer_convergence_summary.csv")
+)
+
+readr::write_csv(
+  fitted_parameter_recovery,
+  file.path(TABLE_DIR, "fitted_layer_parameter_recovery.csv")
+)
+
+readr::write_csv(
+  fitted_risk_summary,
+  file.path(TABLE_DIR, "fitted_layer_risk_summary.csv")
+)
+
+readr::write_csv(
+  fitted_ranking_summary,
+  file.path(TABLE_DIR, "fitted_layer_ranking_summary.csv")
+)
+
+readr::write_csv(
+  fitted_pairwise_summary,
+  file.path(TABLE_DIR, "fitted_layer_pairwise_ranking_summary.csv")
+)
+
+knitr::kable(
+  fitted_convergence_summary,
+  digits = 4,
+  caption = "Convergence and PMF-coherence results for the fitted simulation layer."
+)
+
+knitr::kable(
+  fitted_parameter_recovery,
+  digits = 5,
+  caption = "Parameter recovery for correctly specified fitted models."
+)
+
+knitr::kable(
+  fitted_risk_summary |>
+    select(
+      experiment,
+      scenario,
+      target,
+      estimator,
+      replications,
+      mean_risk,
+      mean_oracle_risk,
+      ratio_of_mean_risks_vs_oracle,
+      MCSE_ratio_of_mean_risks_vs_oracle,
+      mean_excess_risk_vs_oracle,
+      MCSE_excess_risk_vs_oracle
+    ),
+  digits = 5,
+  caption = paste0(
+    "Fitted-model risk results. Relative risk is reported ",
+    "as the ratio of mean estimator risk to mean oracle risk."
+  )
+)
+
+knitr::kable(
+  fitted_ranking_summary |>
+    filter(scope == "complete-window location"),
+  digits = 4,
+  caption = "Complete-window location screening performance in the fitted simulation layer."
+)
+
+if (nrow(fitted_structural_results) > 0L) {
+  mean_or_na <- function(x) {
+    x <- x[is.finite(x)]
+    if (length(x) == 0L) NA_real_ else mean(x)
+  }
+
+  max_or_na <- function(x) {
+    x <- x[is.finite(x)]
+    if (length(x) == 0L) NA_real_ else max(x)
+  }
+
+  fitted_structural_summary <- fitted_structural_results |>
+    group_by(experiment, scenario, fitted_model) |>
+    summarise(
+      replications = n(),
+      mean_fitted_parameter = mean_or_na(fitted_parameter),
+      target_admissibility_rate = mean_or_na(
+        as.numeric(target_representation_admissible)
+      ),
+      fitted_underdispersion_rate = mean_or_na(
+        as.numeric(fitted_underdispersed)
+      ),
+      mean_mechanical_weight = mean_or_na(
+        mean_mechanical_weight
+      ),
+      mean_negative_mechanical_fraction = mean_or_na(
+        fraction_mechanical_negative
+      ),
+      mean_quadrature_mean_convergence_rate = mean_or_na(
+        fraction_quadrature_mean_converged
+      ),
+      mean_quadrature_variance_convergence_rate = mean_or_na(
+        fraction_quadrature_variance_converged
+      ),
+      mean_quadrature_joint_convergence_rate = mean_or_na(
+        fraction_quadrature_joint_converged
+      ),
+      mean_quadrature_fallback_rate = mean_or_na(
+        fraction_quadrature_fallback_used
+      ),
+      maximum_quadrature_nodes = max_or_na(
+        maximum_quadrature_nodes
+      ),
+      maximum_quadrature_mean_change = max_or_na(
+        maximum_quadrature_mean_change
+      ),
+      maximum_quadrature_variance_change = max_or_na(
+        maximum_quadrature_variance_change
+      ),
+      maximum_quadrature_fallback_error = max_or_na(
+        maximum_quadrature_fallback_error
+      ),
+      .groups = "drop"
+    )
+
+  com_structural_validation <- fitted_structural_summary |>
+    filter(experiment == "Experiment 3")
+
+  if (nrow(com_structural_validation) > 0L) {
+    print(
+      knitr::kable(
+        com_structural_validation |>
+          select(
+            scenario,
+            replications,
+            mean_fitted_parameter,
+            mean_quadrature_mean_convergence_rate,
+            mean_quadrature_variance_convergence_rate,
+            mean_quadrature_joint_convergence_rate,
+            mean_quadrature_fallback_rate,
+            maximum_quadrature_nodes,
+            maximum_quadrature_mean_change,
+            maximum_quadrature_variance_change,
+            maximum_quadrature_fallback_error
+          ),
+        digits = 12,
+        caption = paste0(
+          "Numerical validation of fitted-layer COM-Poisson ",
+          "posterior integration."
+        )
+      )
+    )
+
+    # The posterior mean is the EB quantity used in fitted-layer risk and
+    # ranking calculations. Every retained posterior mean must converge,
+    # either by Gaussian quadrature or by the rare adaptive-integration fallback.
+    failed_mean_integrals <- fitted_quadrature_results |>
+      filter(!quadrature_mean_converged)
+
+    if (nrow(failed_mean_integrals) > 0L) {
+      print(
+        knitr::kable(
+          failed_mean_integrals |>
+            arrange(desc(quadrature_mean_change)) |>
+            select(
+              scenario,
+              replication,
+              validation_row,
+              observed_count,
+              fitted_mu,
+              fitted_nu,
+              quadrature_nodes,
+              quadrature_mean_change,
+              quadrature_fallback_used,
+              quadrature_fallback_error,
+              quadrature_fallback_message
+            ),
+          digits = 12,
+          caption = paste0(
+            "Fitted COM posterior means that did not meet the ",
+            "requested numerical tolerance."
+          )
+        )
+      )
+    }
+
+    stopifnot(
+      nrow(failed_mean_integrals) == 0L,
+      all(
+        com_structural_validation$
+          mean_quadrature_mean_convergence_rate == 1
+      )
+    )
+
+    # Posterior variance is not used in fitted-layer risk/ranking calculations.
+    # Report rather than reject rare second-moment/variance tolerance misses.
+    variance_convergence_diagnostic <- fitted_quadrature_results |>
+      summarise(
+        evaluations = n(),
+        mean_convergence_rate = mean(
+          quadrature_mean_converged
+        ),
+        variance_convergence_rate = mean(
+          quadrature_variance_converged
+        ),
+        joint_convergence_rate = mean(
+          quadrature_joint_converged
+        ),
+        fallback_rate = mean(
+          quadrature_fallback_used
+        ),
+        maximum_nodes = max(
+          quadrature_nodes
+        )
+      )
+
+    print(
+      knitr::kable(
+        variance_convergence_diagnostic,
+        digits = 12,
+        caption = paste0(
+          "Observation-level numerical diagnostics for fitted ",
+          "COM-Poisson posterior integration."
+        )
+      )
+    )
+  }
+
+  readr::write_csv(
+    fitted_structural_summary,
+    file.path(TABLE_DIR, "fitted_layer_structural_summary.csv")
+  )
+
+  knitr::kable(
+    fitted_structural_summary,
+    digits = 5,
+    caption = "Structural diagnostics for fitted GP2 and COM-Poisson scenarios."
+  )
+}
+```
+
+
+# Manuscript comparison tables (Reviewer 2, Sections 5.3-5.5)
+
+These tables collect, in one place, the parameters tested, the oracle (known-parameter) performance, the fitted-model performance relative to the oracle, and the sampling variability of the estimated population parameters. They are written as CSV and as LaTeX fragments for the manuscript.
+
+The fitted layer generates outcomes independently for every segment-year of the Washington location-year design, so each simulated annual count is an independent draw given its mean. Location-scope summaries therefore sum annual posteriors, which is the exact posterior for the window total under this independent design. No temporal dependence is simulated or required; the empirical application's HSM window aggregation is not used here.
+
+```{r manuscript-comparison-tables, eval=RUN_FITTED_LAYER}
+estimator_labels <- c(
+  NB2_fitted = "Fitted NB2 posterior",
+  PIG2_fitted = "Fitted PIG2 posterior",
+  oracle_correct = "Oracle (true hierarchy and parameters)",
+  fitted_borel = "Fitted Borel posterior",
+  fitted_poisson_mix = "Fitted positive-mixture posterior",
+  oracle_borel = "Oracle Borel posterior",
+  oracle_poisson_mix = "Oracle positive-mixture posterior",
+  fitted_exact = "Fitted exact posterior",
+  fitted_mechanical = "Fitted mechanical Poisson-weight estimator",
+  fitted_mechanical_clipped = "Fitted mechanical estimator, clipped at 0",
+  oracle_exact = "Oracle exact posterior"
+)
+
+manuscript_risk_table <- fitted_risk_summary |>
+  mutate(
+    estimator_label = dplyr::coalesce(
+      unname(estimator_labels[estimator]),
+      estimator
+    ),
+    is_oracle = grepl("^oracle", estimator)
+  ) |>
+  arrange(experiment, scenario, target, desc(is_oracle), estimator) |>
+  transmute(
+    experiment,
+    scenario,
+    target,
+    estimator = estimator_label,
+    replications,
+    oracle_mse = mean_oracle_risk,
+    estimator_mse = mean_risk,
+    mse_ratio = ratio_of_mean_risks_vs_oracle,
+    mse_ratio_mcse = MCSE_ratio_of_mean_risks_vs_oracle,
+    excess_mse = mean_excess_risk_vs_oracle,
+    excess_mse_mcse = MCSE_excess_risk_vs_oracle,
+    replication_ratio_q025 = lower_025_replication_risk_ratio,
+    replication_ratio_q975 = upper_975_replication_risk_ratio
+  )
+
+manuscript_parameter_table <- fitted_parameter_recovery |>
+  filter(parameter_type == "distribution") |>
+  transmute(
+    experiment,
+    scenario,
+    fitted_model,
+    parameter,
+    replications,
+    mean_estimate,
+    bias,
+    empirical_sd,
+    RMSE,
+    MCSE_bias
+  )
+
+readr::write_csv(
+  manuscript_risk_table,
+  file.path(TABLE_DIR, "manuscript_oracle_vs_fitted_risk.csv")
+)
+readr::write_csv(
+  manuscript_parameter_table,
+  file.path(TABLE_DIR, "manuscript_parameter_recovery.csv")
+)
+
+writeLines(
+  knitr::kable(
+    manuscript_risk_table |>
+      select(
+        scenario, target, estimator, oracle_mse, estimator_mse,
+        mse_ratio, mse_ratio_mcse, excess_mse, excess_mse_mcse
+      ),
+    format = "latex",
+    booktabs = TRUE,
+    digits = c(0, 0, 0, 5, 5, 3, 4, 5, 5)
+  ),
+  file.path(TABLE_DIR, "manuscript_oracle_vs_fitted_risk.tex")
+)
+
+writeLines(
+  knitr::kable(
+    manuscript_parameter_table |>
+      select(scenario, parameter, mean_estimate, bias, empirical_sd, RMSE),
+    format = "latex",
+    booktabs = TRUE,
+    digits = c(0, 0, 4, 4, 4, 4)
+  ),
+  file.path(TABLE_DIR, "manuscript_parameter_recovery.tex")
+)
+
+knitr::kable(
+  manuscript_risk_table,
+  digits = 5,
+  caption = "Oracle versus fitted-model MSE for every fitted-layer scenario."
+)
+
+knitr::kable(
+  manuscript_parameter_table,
+  digits = 5,
+  caption = "Sampling variability of the estimated distribution parameters (correctly specified fits)."
+)
+```
+
+# Numerical checks
+
+```{r numerical-checks}
+# The recurrence-based PIG2 Bessel ratios should agree with direct scaled
+# Bessel evaluation over the moderate count range where direct evaluation is
+# numerically safe.
+pig_ratio_check <- tidyr::crossing(
+  y = 0:20,
+  z = c(0.75, 2, 5, 20)
+) |>
+  mutate(
+    recurrence = purrr::map2_dbl(y, z, pig2_half_integer_ratio),
+    direct = mapply(
+      function(y_value, z_value) {
+        besselK(
+          z_value,
+          nu = y_value + 0.5,
+          expon.scaled = TRUE
+        ) /
+          besselK(
+            z_value,
+            nu = y_value - 0.5,
+            expon.scaled = TRUE
+          )
+      },
+      y,
+      z
+    ),
+    relative_error = abs(recurrence - direct) / pmax(abs(direct), 1e-15)
+  )
+
+stopifnot(
+  max(pig_ratio_check$relative_error, na.rm = TRUE) < 1e-10
+)
+
+# NB2 exact posterior must equal the common BLP to numerical precision.
+check_y <- 0:20
+check_mu <- 2
+check_eta <- 0.5
+
+nb2_check <- nb2_posterior(check_y, check_mu, check_eta)$mean
+blp_check <- common_blp(check_y, check_mu, check_eta)
+
+stopifnot(
+  max(abs(nb2_check - blp_check)) < 1e-12
+)
+
+# GP2 marginal probability masses should normalize on the adaptive support.
+gp_checks <- tidyr::crossing(
+  mu = c(0.25, 2, 10),
+  alpha = c(0.08, 0.30, 0.50)
+) |>
+  mutate(
+    retained_mass = purrr::map2_dbl(
+      mu,
+      alpha,
+      ~ gp2_support(.x, .y)$retained_mass_before_normalization[[1L]]
+    )
+  )
+
+stopifnot(
+  min(gp_checks$retained_mass) >= 1 - 1e-8,
+  max(gp_checks$retained_mass) <= 1 + 1e-10
+)
+
+# COM-Poisson inversion should reproduce the requested mean.
+cmp_checks <- tidyr::crossing(
+  mu = c(0.25, 1, 5),
+  nu = c(1.25, 1.50, 2.00, 3.00)
+) |>
+  mutate(
+    lambda = purrr::map2_dbl(mu, nu, cmp_lambda_from_mean),
+    recovered_mu = purrr::map2_dbl(
+      lambda,
+      nu,
+      ~ cmp_moments_lambda(.x, .y)$mean
+    ),
+    absolute_error = abs(recovered_mu - mu)
+  )
+
+stopifnot(
+  max(cmp_checks$absolute_error) < 1e-7
+)
+
+knitr::kable(
+  cmp_checks,
+  digits = 10,
+  caption = "COM-Poisson mean-parameterization numerical checks."
+)
+```
+
+# Session information
+
+```{r session-information}
+future::plan(future::sequential)
+sessionInfo()
+```

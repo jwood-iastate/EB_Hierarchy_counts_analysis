@@ -1,0 +1,45 @@
+
+\begin{tabular}{lllrrrrrr}
+\toprule
+scenario & target & estimator & oracle\_mse & estimator\_mse & mse\_ratio & mse\_ratio\_mcse & excess\_mse & excess\_mse\_mcse\\
+\midrule
+NB2 truth; eta=0.25 & latent Poisson rate & Oracle (true hierarchy and parameters) & 0.12790 & 0.12790 & 1.000 & 0.0000 & 0.00000 & 0.00000\\
+NB2 truth; eta=0.25 & latent Poisson rate & Fitted NB2 posterior & 0.12790 & 0.13763 & 1.076 & 0.0056 & 0.00973 & 0.00073\\
+NB2 truth; eta=0.25 & latent Poisson rate & Fitted PIG2 posterior & 0.12790 & 0.13760 & 1.076 & 0.0050 & 0.00971 & 0.00064\\
+NB2 truth; eta=1.00 & latent Poisson rate & Oracle (true hierarchy and parameters) & 0.25974 & 0.25974 & 1.000 & 0.0000 & 0.00000 & 0.00000\\
+NB2 truth; eta=1.00 & latent Poisson rate & Fitted NB2 posterior & 0.25974 & 0.26395 & 1.016 & 0.0024 & 0.00422 & 0.00061\\
+\addlinespace
+NB2 truth; eta=1.00 & latent Poisson rate & Fitted PIG2 posterior & 0.25974 & 0.26920 & 1.036 & 0.0030 & 0.00946 & 0.00076\\
+PIG2 truth; eta=0.25 & latent Poisson rate & Oracle (true hierarchy and parameters) & 0.12376 & 0.12376 & 1.000 & 0.0000 & 0.00000 & 0.00000\\
+PIG2 truth; eta=0.25 & latent Poisson rate & Fitted NB2 posterior & 0.12376 & 0.13472 & 1.089 & 0.0055 & 0.01096 & 0.00068\\
+PIG2 truth; eta=0.25 & latent Poisson rate & Fitted PIG2 posterior & 0.12376 & 0.13359 & 1.079 & 0.0050 & 0.00983 & 0.00061\\
+PIG2 truth; eta=1.00 & latent Poisson rate & Oracle (true hierarchy and parameters) & 0.25227 & 0.25227 & 1.000 & 0.0000 & 0.00000 & 0.00000\\
+\addlinespace
+PIG2 truth; eta=1.00 & latent Poisson rate & Fitted NB2 posterior & 0.25227 & 0.26884 & 1.066 & 0.0080 & 0.01656 & 0.00208\\
+PIG2 truth; eta=1.00 & latent Poisson rate & Fitted PIG2 posterior & 0.25227 & 0.25588 & 1.014 & 0.0029 & 0.00361 & 0.00073\\
+GP2 marginal; alpha=0.08 & Borel-cluster expected frequency & Oracle Borel posterior & 0.06018 & 0.06018 & 1.000 & 0.0000 & 0.00000 & 0.00000\\
+GP2 marginal; alpha=0.08 & Borel-cluster expected frequency & Fitted Borel posterior & 0.06018 & 0.06306 & 1.048 & 0.0024 & 0.00288 & 0.00015\\
+GP2 marginal; alpha=0.08 & Borel-cluster expected frequency & Fitted positive-mixture posterior & 0.06018 & 0.39535 & 6.569 & 0.0508 & 0.33517 & 0.00213\\
+\addlinespace
+GP2 marginal; alpha=0.08 & positive Poisson-mixture rate & Oracle positive-mixture posterior & 0.10092 & 0.10092 & 1.000 & 0.0000 & 0.00000 & 0.00000\\
+GP2 marginal; alpha=0.08 & positive Poisson-mixture rate & Fitted Borel posterior & 0.10092 & 0.42406 & 4.202 & 0.0156 & 0.32315 & 0.00140\\
+GP2 marginal; alpha=0.08 & positive Poisson-mixture rate & Fitted positive-mixture posterior & 0.10092 & 0.11137 & 1.104 & 0.0038 & 0.01046 & 0.00039\\
+GP2 marginal; alpha=0.30 & Borel-cluster expected frequency & Oracle Borel posterior & 0.16006 & 0.16006 & 1.000 & 0.0000 & 0.00000 & 0.00000\\
+GP2 marginal; alpha=0.30 & Borel-cluster expected frequency & Fitted Borel posterior & 0.16006 & 0.17047 & 1.065 & 0.0024 & 0.01041 & 0.00040\\
+\addlinespace
+GP2 marginal; alpha=0.30 & Borel-cluster expected frequency & Fitted positive-mixture posterior & 0.16006 & 0.52370 & 3.272 & 0.1325 & 0.36364 & 0.02147\\
+GP2 marginal; alpha=0.30 & positive Poisson-mixture rate & Oracle positive-mixture posterior & 0.22561 & 0.22561 & 1.000 & 0.0000 & 0.00000 & 0.00000\\
+GP2 marginal; alpha=0.30 & positive Poisson-mixture rate & Fitted Borel posterior & 0.22561 & 0.59507 & 2.638 & 0.0939 & 0.36946 & 0.02196\\
+GP2 marginal; alpha=0.30 & positive Poisson-mixture rate & Fitted positive-mixture posterior & 0.22561 & 0.23118 & 1.025 & 0.0010 & 0.00557 & 0.00024\\
+COM unit-gap; nu=1.50 & unit-gap latent expected frequency & Oracle exact posterior & 0.07739 & 0.07739 & 1.000 & 0.0000 & 0.00000 & 0.00000\\
+\addlinespace
+COM unit-gap; nu=1.50 & unit-gap latent expected frequency & Fitted exact posterior & 0.07739 & 0.08096 & 1.046 & 0.0026 & 0.00357 & 0.00020\\
+COM unit-gap; nu=1.50 & unit-gap latent expected frequency & Fitted mechanical Poisson-weight estimator & 0.07739 & 0.24343 & 3.146 & 0.0347 & 0.16604 & 0.00251\\
+COM unit-gap; nu=1.50 & unit-gap latent expected frequency & Fitted mechanical estimator, clipped at 0 & 0.07739 & 0.24276 & 3.137 & 0.0342 & 0.16537 & 0.00247\\
+COM unit-gap; nu=2.00 & unit-gap latent expected frequency & Oracle exact posterior & 0.06032 & 0.06032 & 1.000 & 0.0000 & 0.00000 & 0.00000\\
+COM unit-gap; nu=2.00 & unit-gap latent expected frequency & Fitted exact posterior & 0.06032 & 0.06333 & 1.050 & 0.0025 & 0.00300 & 0.00015\\
+\addlinespace
+COM unit-gap; nu=2.00 & unit-gap latent expected frequency & Fitted mechanical Poisson-weight estimator & 0.06032 & 0.31797 & 5.271 & 0.0585 & 0.25765 & 0.00329\\
+COM unit-gap; nu=2.00 & unit-gap latent expected frequency & Fitted mechanical estimator, clipped at 0 & 0.06032 & 0.30900 & 5.122 & 0.0535 & 0.24868 & 0.00300\\
+\bottomrule
+\end{tabular}

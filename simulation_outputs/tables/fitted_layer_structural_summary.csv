@@ -1,0 +1,5 @@
+experiment,scenario,fitted_model,replications,mean_fitted_parameter,target_admissibility_rate,fitted_underdispersion_rate,mean_mechanical_weight,mean_negative_mechanical_fraction,mean_quadrature_mean_convergence_rate,mean_quadrature_variance_convergence_rate,mean_quadrature_joint_convergence_rate,mean_quadrature_fallback_rate,maximum_quadrature_nodes,maximum_quadrature_mean_change,maximum_quadrature_variance_change,maximum_quadrature_fallback_error
+Experiment 2,GP2 marginal; alpha=0.08,GP2,1000,0.07512660052089273,0.987,NA,NA,NA,NA,NA,NA,NA,NA,NA,NA,NA
+Experiment 2,GP2 marginal; alpha=0.30,GP2,1000,0.29135205675253667,1,NA,NA,NA,NA,NA,NA,NA,NA,NA,NA,NA
+Experiment 3,COM unit-gap; nu=1.50,COM,1000,1.5288180549565427,1,1,1.1103469201034604,6.531986531986526e-4,1,0.9999292929292929,0.9999292929292929,3.367003367003372e-5,512,1.7624593784404397e-7,1.6975570488186875e-6,5.526414002323715e-10
+Experiment 3,COM unit-gap; nu=2.00,COM,1000,2.037831409406574,1,1,1.2128117832512073,0.006696969696969696,1,0.9991717171717172,0.9991717171717172,2.929292929292931e-4,512,3.0880231860486163e-6,2.396797615977775e-5,1.9437495003756842e-9

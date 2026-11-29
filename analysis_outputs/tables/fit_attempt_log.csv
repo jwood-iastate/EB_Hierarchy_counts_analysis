@@ -1,0 +1,10 @@
+model,family,method,basic_usable,pmf_pass,usable,log_likelihood,elapsed_seconds,convergence_code,convergence_message,checked_support_maximum,nonfinite_count,out_of_range_count,partial_mass_violations,event_bound_violations,maximum_partial_mass,maximum_probability,pmf_audit_error
+Poisson,POISSON,BFGS,TRUE,TRUE,TRUE,-864.5056653609462,0.010998010635375977,0,successful convergence ,10,0,0,0,0,1,0.9773475405192135,NA
+NB1,NB1,BFGS,TRUE,TRUE,TRUE,-861.2165692123627,0.0239865779876709,0,successful convergence ,10,0,0,0,0,0.9999999999973195,0.9776676815733834,NA
+NB2,NB2,BFGS,TRUE,TRUE,TRUE,-860.2114625811687,0.0235137939453125,0,successful convergence ,10,0,0,0,0,1,0.9774395588359392,NA
+NB-P,NBP,BFGS,TRUE,TRUE,TRUE,-859.6626048918904,0.11251044273376465,0,successful convergence ,10,0,0,0,0,1,0.9775247369474824,NA
+PIG2,PIG2,BFGS,TRUE,TRUE,TRUE,-860.0381191831932,0.27451586723327637,0,successful convergence ,10,0,0,0,0,1.0000000000000007,0.9774904569132895,NA
+COM-Poisson,COM,BHHH,TRUE,TRUE,TRUE,-859.7910429662808,1.959676742553711,8,successive function values within relative tolerance limit (reltol),10,0,0,0,0,1,0.9775065131692932,NA
+GP2,GP2,NM,TRUE,TRUE,TRUE,-860.3064910954997,0.43370795249938965,0,successful convergence ,10,0,0,0,0,1,0.9774044215383043,NA
+Poisson-lognormal,PLN,BHHH,TRUE,TRUE,TRUE,-860.0259559276759,19.826892375946045,8,successive function values within relative tolerance limit (reltol),10,0,0,0,0,1.0000000000000049,0.9774756247251989,NA
+Sichel,SI,BFGS,TRUE,TRUE,TRUE,-859.8876450517595,2.689227819442749,0,successful convergence ,10,0,0,0,0,1.000000000000002,0.9775347592303294,NA

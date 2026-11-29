@@ -1,0 +1,2 @@
+n,mean_difference,mean_absolute_difference,root_mean_squared_difference,maximum_absolute_difference,spearman,max_pig2_formula_ratio_mean_difference,max_pig2_formula_ratio_variance_difference
+102,0.012824811462671224,0.024812918907636126,0.06270604913015897,0.3614494573311866,0.9999321462700239,4.085620730620576e-14,7.815970093361102e-14
